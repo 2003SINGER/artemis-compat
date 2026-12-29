@@ -2114,11 +2114,16 @@ bool LuaEngine::SaveSnapshot(const std::string& file) {
     const auto path=SavePath(save_dir_,file);
     const auto handler=event_handlers_.find("onSave");
     if(path.empty() || path==SavePath(save_dir_,"system.dat") || path==SavePath(save_dir_,"saveg.dat") ||
-       saving_ || handler==event_handlers_.end() || handler->second.empty()) {
-        Log(kLogError,"save: checkpoint needs a valid slot and onSave callback");return false;
+       saving_) {
+        Log(kLogError,"save: checkpoint needs a valid slot");return false;
     }
-    saving_=true;const bool ready=CallEvent(handler->second,{{"file",file}},false);saving_=false;
-    if(!ready)return false;
+    // Legacy IET games issue [save file=...] without an onSave callback.
+    // The generic checkpoint already captures variables, runner flow, scopes
+    // and scene commands; a callback is optional extra game preparation.
+    if(handler!=event_handlers_.end() && !handler->second.empty()) {
+        saving_=true;const bool ready=CallEvent(handler->second,{{"file",file}},false);saving_=false;
+        if(!ready)return false;
+    }
 
     CheckpointV2 checkpoint;
     for(const auto& v:vars_) {
@@ -2149,15 +2154,16 @@ bool LuaEngine::SaveSnapshot(const std::string& file) {
 }
 
 bool LuaEngine::LoadSnapshot(const std::string& file) {
-    auto handler=event_handlers_.find("onLoad");
-    if(handler==event_handlers_.end() || handler->second.empty()) {
-        Log(kLogError,"load: native snapshot requires the game's onLoad restorer");return false;
-    }
+    const auto handler=event_handlers_.find("onLoad");
+    const bool have_handler=handler!=event_handlers_.end() && !handler->second.empty();
     const auto path=SavePath(save_dir_,file);
     std::vector<uint8_t> bytes;
     if(path.empty() || !ReadSaveFile(path,bytes)) {Log(kLogError,"load: cannot read slot "+file);return false;}
     const bool native=bytes.size()>=4 && std::memcmp(bytes.data(),"BOWS",4)==0;
     const bool legacy=bytes.size()>=8 && std::memcmp(bytes.data(),"ARCV",4)==0 && bytes[4]==1;
+    if((native || legacy) && !have_handler) {
+        Log(kLogError,"load: native snapshot requires the game's onLoad restorer");return false;
+    }
 
     if(!native && !legacy) {
         CheckpointV2 checkpoint;
@@ -2209,8 +2215,8 @@ bool LuaEngine::LoadSnapshot(const std::string& file) {
             StoreLyevent(command.attrs.at("id"),{command.attrs.begin(),command.attrs.end()});
         }
         advance(LoadPhase::RebuildDerived);
-        if(!CallEvent(handler->second,{{"file",file}},false)) return false;
-        Log(kLogInfo,"load: v2 checkpoint restored via onLoad: "+file+
+        if(have_handler && !CallEvent(handler->second,{{"file",file}},false)) return false;
+        Log(kLogInfo,"load: v2 checkpoint restored"+std::string(have_handler?" via onLoad":"")+": "+file+
             " layers="+std::to_string(checkpoint.scene.size()));
         return true;
     }

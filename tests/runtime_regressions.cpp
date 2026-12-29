@@ -284,6 +284,22 @@ int main(int argc, char** argv) {
         assert(#slots[1].date==6 and slots[1].date[1]>=1970)
         assert(slots[2].date[1]==2000 and #slots[3].date==0)
     )","migrated date"),"recover a matching ARCV date without altering valid dates or inventing missing-file dates");
+    {
+        // Legacy IET scripts issue [save file=...] without registering
+        // onSave/onLoad. V2 checkpoint capture/restore must still work; the
+        // callbacks remain optional (native BOWS import still requires onLoad).
+        artc::LuaEngine no_handler; no_handler.SetSaveDir(slot_dir.string());
+        Check(no_handler.Init(&slot_packs, artc::Ini{},"android",32,32,nullptr),
+              "initialize checkpoint without save handlers");
+        Check(no_handler.DoString("e:tag{'var',name='plain.value',data='41'}; e:tag{'save',file='plain-v2.dat'}",
+                                  "no-handler v2 save"), "save without onSave callback");
+        Check(std::filesystem::exists(slot_dir/"plain-v2.dat"), "no-handler v2 slot written");
+        Check(no_handler.DoString("e:tag{'var',name='plain.value',data='0'}",
+                                  "mutate after save"), "mutate value before load");
+        Check(no_handler.LoadSnapshot("plain-v2.dat"), "load v2 checkpoint without onLoad callback");
+        Check(no_handler.DoString("assert(e:var('plain.value')=='41')", "no-handler restore"),
+              "v2 variables restored without onLoad");
+    }
     std::filesystem::remove_all(slot_dir);
     // Optional private, read-only original snapshots; never included in fixtures.
     for(int i=1;i<argc;++i) {
