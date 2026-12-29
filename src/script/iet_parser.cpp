@@ -35,8 +35,10 @@ void ParseIetInstruction(const std::string &body, std::string &tag,
     while (i < body.size()) {
         std::string key;
         if (!read_token(key)) { ++i; continue; }
+        while (i < body.size() && std::isspace(static_cast<unsigned char>(body[i]))) ++i;
         if (i < body.size() && body[i] == '=') {
             ++i;
+            while (i < body.size() && std::isspace(static_cast<unsigned char>(body[i]))) ++i;
             std::string val;
             bool quoted = false;
             if (i < body.size() && body[i] == '"') { quoted = true; ++i; }

@@ -863,6 +863,29 @@ bool ParseIetScript(const std::string &text, AsbScript *out) {
             if (line.find("*/") == std::string::npos) in_block_comment = true;
             continue;
         }
+        // A tag on its own opening line can have one attribute per line.
+        // Commit lookahead only after a standalone closing bracket.
+        if (line.size() > 1 && line.front() == '[' &&
+            line.find_first_of(" \t[]", 1) == std::string::npos) {
+            std::string group = line;
+            size_t next = pos;
+            while (next < text.size()) {
+                size_t end = text.find('\n', next);
+                if (end == std::string::npos) end = text.size();
+                std::string part = text.substr(next, end - next);
+                next = end + 1;
+                part.erase(0, part.find_first_not_of(" \t"));
+                part.erase(part.find_last_not_of(" \t\r") + 1);
+                if (part == "]") {
+                    line = group + "]";
+                    pos = next;
+                    break;
+                }
+                if (part.empty() || part.rfind("//", 0) == 0) continue;
+                if (part.front() == '[' || part.find('=') == std::string::npos) break;
+                group += " " + part;
+            }
+        }
         // comment / blank
         const std::string trimmed = line.substr(0, 2);
         if (line.empty() || trimmed == "//") continue;

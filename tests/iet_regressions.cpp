@@ -274,6 +274,15 @@ int main() {
               "Lua blocks pass through byte for byte");
     }
 
+    {
+        artc::AsbScript script;
+        Check(artc::ParseIetScript(artc::PreprocessScript(
+            "[lytween\r\n\tid = \"a\"\r\n\tparam\t= \"xscale\"\r\n\tto = \"100\"\r\n\t]\r\n[stop]"), &script)
+            && script.lines.size() >= 2 && script.lines[0].command == "lytween"
+            && script.lines[0].attrs.size() == 3 && script.lines[0].attrs[1].second == "xscale"
+            && script.lines[1].command == "stop", "multiline animation followed by stop");
+    }
+
     // ---- 5) both execution paths ignore tags and Lua inside comments ------
     for (bool linear : {true, false}) {
         Trace trace;
