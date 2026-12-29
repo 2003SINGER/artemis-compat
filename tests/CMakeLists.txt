@@ -292,3 +292,7 @@ add_test(NAME iet_indented_lua_regressions COMMAND iet_indented_lua_regressions)
 add_executable(lua_random_range_regressions lua_random_range_regressions.cpp)
 target_link_libraries(lua_random_range_regressions PRIVATE artemis::core)
 add_test(NAME lua_random_range_regressions COMMAND lua_random_range_regressions)
+
+add_executable(lua_tag_filter_attrs_regressions lua_tag_filter_attrs_regressions.cpp)
+target_link_libraries(lua_tag_filter_attrs_regressions PRIVATE artemis::core)
+add_test(NAME lua_tag_filter_attrs_regressions COMMAND lua_tag_filter_attrs_regressions)
