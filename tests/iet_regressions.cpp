@@ -274,6 +274,15 @@ int main() {
               "Lua blocks pass through byte for byte");
     }
 
+    {
+        artc::LuaEngine lua;
+        Check(lua.Init(&packs, ini, "windows", 1280, 720), "indexed expression init");
+        lua.DispatchTag("var", {{"name", "t.i"}, {"data", "2"}});
+        lua.DispatchTag("var", {{"name", "li.2.width"}, {"data", "76"}});
+        Check(lua.ResolveValue("$100 - li.(t.i).width") == "24", "indexed layer dimension");
+        Check(lua.ResolveValue("$$'li.' + t.i + '.width'") == "76", "indirect expression");
+    }
+
     // ---- 5) both execution paths ignore tags and Lua inside comments ------
     for (bool linear : {true, false}) {
         Trace trace;

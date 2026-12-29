@@ -968,7 +968,10 @@ std::string LuaEngine::ResolveValue(const std::string& value) const {
         const auto system=sysvals_.find(key);
         return system!=sysvals_.end() ? system->second : std::string("0");
     };
-    if(EvaluateExpression(value.substr(1),variable,result)) return result;
+    // A second dollar requests an indirect lookup of the computed key.
+    const bool indirect = value.size() > 1 && value[1] == '$';
+    if(EvaluateExpression(value.substr(indirect ? 2 : 1),variable,result))
+        return indirect ? variable(result) : result;
     Log(kLogWarn,"invalid Artemis expression: "+value);
     return "0";
 }
