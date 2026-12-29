@@ -79,7 +79,24 @@ private:
                     ++pos_;
                 }
                 if(start==pos_) ok_=false;
-                const std::string name=source_.substr(start,pos_-start);
+                std::string name=source_.substr(start,pos_-start);
+                // Dotted subscripts interpolate a value into the variable key.
+                while(ok_ && !name.empty() && name.back()=='.' &&
+                      pos_<source_.size() && source_[pos_]=='(') {
+                    ++pos_;
+                    Value index=Expression(1,evaluate);
+                    if(!Take(')')) {ok_=false;break;}
+                    if(evaluate) name+=index.String();
+                    const size_t suffix=pos_;
+                    if(pos_<source_.size() && source_[pos_]=='.') {
+                        while(pos_<source_.size()) {
+                            const unsigned char c=source_[pos_];
+                            if(!std::isalnum(c) && c!='_' && c!='.' && c<128) break;
+                            ++pos_;
+                        }
+                        name.append(source_,suffix,pos_-suffix);
+                    } else break;
+                }
                 if(name=="true") v=Value(1);
                 else if(name=="false") v=Value(0);
                 else if(evaluate) v=Value(variable_(name));
