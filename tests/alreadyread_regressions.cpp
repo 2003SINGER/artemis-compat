@@ -242,7 +242,9 @@ fs::path MakeFixturePack(const fs::path &dir) {
     const auto pack_path = dir / "root.pfs";
     std::vector<uint8_t> font_bytes;
     {
-        std::ifstream fin(fs::path(ARTC_TEST_DATA) / "rectangle.ttf", std::ios::binary | std::ios::ate);
+        const char *env_data = std::getenv("ARTC_TEST_DATA");
+        const fs::path data_dir = (env_data && env_data[0]) ? fs::path(env_data) : fs::path(ARTC_TEST_DATA);
+        std::ifstream fin(data_dir / "rectangle.ttf", std::ios::binary | std::ios::ate);
         if (fin) {
             const auto sz = fin.tellg();
             font_bytes.resize(static_cast<size_t>(sz));
