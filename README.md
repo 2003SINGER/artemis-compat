@@ -4,6 +4,52 @@ Linux integration fork of [SIRENA-Core/artemis-compat](https://github.com/SIRENA
 
 用 `x55/main` 测试六项改动组合后的行为。要复现原版，请切回 `main`（`f5b0c73`）。[原版说明与接入指南](README.upstream.md) · [许可证](LICENSE)
 
+同一目录约定 · [yuris-kernel](https://github.com/2003SINGER/yuris-kernel/blob/dev/portable-launcher/README.md) · [krkrsdl2](https://github.com/2003SINGER/krkrsdl2/blob/dev/portable-kag/README.md) · [artemis-compat](https://github.com/2003SINGER/artemis-compat/blob/docs/portable-games/README.md)
+
+## Windows 从这里开始 · Artemis
+
+`docs/portable-games` 在 `x55/main` 基础上补充接入说明。Windows 端先确认宿主接受游戏目录还是具体的 PFS 包，再跟踪从宿主参数到存档读写的实际路径。以下仅演示 [macOS 宿主](src/host/mac_main.mm) 已有的接口，`ROOT` 指向单作目录。
+
+```sh
+artemis-mac "$ROOT/Game/root.pfs" --save-dir "$ROOT/Save"
+```
+
+`--os windows` 选择游戏脚本看到的平台，无法据此判断 Windows 宿主支持哪些命令行参数。PC 端先用独立测试档验证保存和重载，再把实际支持的参数接入启动器。需要覆盖包内文件时，在资源查找层验证同名文件的优先级和缺失回退，保持原 PFS 完整。
+
+目前两款 Artemis 游戏只整理了 `Game/` 和 `Save/`。Windows 运行时由 PC 端推进，尚未做单作 .app 验收。下方 Linux 组合测试的覆盖范围限于列出的用例。
+
+## 便携游戏目录
+
+每款游戏独立一个目录。以下是三端共用的目标布局，只放实际用到的启动器和补丁层。
+
+```text
+游戏名/
+├── Game/              原版完整目录，保留原 EXE、插件和资源的相对位置
+├── Save/              玩家存档，升级和回滚时保留
+├── Patches/           可选，按游戏版本维护
+│   ├── common/        多端共用
+│   ├── windows/       Windows
+│   ├── macos/         macOS
+│   └── linux/x55/     X55 专用
+├── 游戏名.exe          Windows 便携启动器（规划）
+├── 游戏名.app          macOS 启动器
+└── 游戏名.sh           X55 启动脚本
+```
+
+**Windows 接入**　已有相同版本的原版时，把完整原版放在 `Game/`，只需另外部署对应运行时、启动器和适用补丁。首次迁移先备份旧档，在副本上验证读写。直接打开 `Game/` 里的原 EXE 仍遵循原存档规则。不同运行时互读验证通过后再共用 `Save/`，否则分子目录隔离。避免多端同时写档。
+
+### 谁加载补丁
+
+**以下是约定，自动加载尚未实现。** 三端启动器都可以调度补丁。以启动器自身所在目录为根（macOS 取 .app 的父目录），用绝对路径逐项传参，支持中文和空格。Windows 可从 `GetModuleFileNameW` 取得启动器路径，避免依赖快捷方式的工作目录。
+
+1. 启动器检查游戏版本、引擎构建和所需能力。按明确列出的补丁及顺序选择 `common`，再选当前平台，最后选设备。X55 依次使用 `common → linux → linux/x55`，普通 Linux 跳过最后一层。只加载声明的文件，禁止路径越界和自动执行目录里的程序。
+2. 引擎通过已有参数或资源查找接口读取选中的文件。同一资源由后层覆盖前层，同层冲突要明确顺序。未覆盖的资源回到 `Game/`。缺少必需补丁、版本不符或宿主无法加载时，报出具体原因并停止。可选项跳过时记录原因。
+3. 每款游戏记录可复现的组合，包括原版版本、引擎提交、补丁版本和顺序。启动日志列出实际生效的层和存档路径。排错时先用测试档禁用全部补丁，再逐层启用。回滚时恢复匹配的运行时和补丁组合，保留玩家档。
+
+**从 X55 迁移**　逐条检查现有脚本。编译依赖、缺失的引擎接口和通用读档修复进引擎仓库，重新构建对应平台。单作脚本或资源修正放该作补丁层，按键和性能参数留在启动器。先验证共用修正，再为确实有差异的平台加覆盖。仓库只提交代码、说明和可分发的测试样例。
+
+**验收**　从其他工作目录启动，检查标题、对话推进、存档、退出重开和读档。再把整个目录移到带空格的中文路径重复测试，核对 `Game/` 没有新增写入。跨端验证用存档副本做 A 存 → B 读写 → A 再读。
+
 ## 单项审查
 
 下表链接指向各自的单提交分支。每条都直接从原版分出，可以单独取用。组合版合并了共用的测试文件和构建配置。早期的 `review/*` 分支仅供追溯。
