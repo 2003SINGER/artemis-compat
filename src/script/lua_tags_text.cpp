@@ -201,7 +201,17 @@ bool LuaEngine::TagPrint(const std::string &tag, TagAttrs &m) {
         std::string src_script;
         uint32_t src_pos = 0;
         if (script_runner_->CurrentDispatchSource(src_script, src_pos)) {
-            const bool was_read = read_history_.Contains(src_script, src_pos);
+            bool was_read = false;
+            if (last_print_valid_ && last_print_script_ == src_script &&
+                last_print_pos_ == src_pos) {
+                was_read = last_print_was_read_;
+            } else {
+                was_read = read_history_.Contains(src_script, src_pos);
+                last_print_script_ = src_script;
+                last_print_pos_ = src_pos;
+                last_print_was_read_ = was_read;
+                last_print_valid_ = true;
+            }
             sysvals_["status.alreadyread"] = was_read ? "1" : "0";
             page_has_text_ = true;
             if (already_read_enabled_) {

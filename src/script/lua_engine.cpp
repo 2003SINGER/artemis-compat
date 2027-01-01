@@ -1943,12 +1943,9 @@ void LuaEngine::SetControlSkip(bool enabled) {
 
 void LuaEngine::EvaluateSkipControl() {
     if (!waiting_) return;
-    // Consume dispatch-time read state at the wait boundary.
     const bool had_text = page_has_text_;
     const bool had_gated = page_has_gated_read_;
     const bool was_read = page_was_read_;
-    page_has_text_ = false;
-    page_has_gated_read_ = false;
 
     if (had_text && command_skip_ && !control_skip_ && !skip_unread_ && had_gated && !was_read) {
         SetCommandSkip(false);
@@ -1989,7 +1986,14 @@ void LuaEngine::SetWaiting(bool w) {
     // flg.waitflag — the framework stayed in "wait" mode forever and every
     // later click was consumed as a dummy exclick (title buttons dead).
     if (waiting_ && !w) AnnounceWaitState(false);
-    if (!w) { se_wait_ = false; timed_wait_ = false; }
+    if (!w) {
+        se_wait_ = false;
+        timed_wait_ = false;
+        page_has_text_ = false;
+        page_has_gated_read_ = false;
+        page_was_read_ = false;
+        last_print_valid_ = false;
+    }
     else if (!timed_wait_ && !se_wait_) wait_accept_input_ = true;
     waiting_ = w;
     if (w) AnnounceWaitState(true);
@@ -2719,6 +2723,33 @@ bool LuaEngine::DispatchTag(const std::string &tag,
                             const std::vector<std::pair<std::string, std::string>> &attrs,
                             bool apply_filter) {
     if (!L_) return false;
+    if (apply_filter && tag == "print" && script_runner_) {
+        bool has_data = false;
+        for (const auto &kv : attrs) {
+            if (kv.first == "data" && !kv.second.empty()) {
+                has_data = true;
+                break;
+            }
+        }
+        if (has_data) {
+            std::string src_script;
+            uint32_t src_pos = 0;
+            if (script_runner_->CurrentDispatchSource(src_script, src_pos)) {
+                bool was_read = false;
+                if (last_print_valid_ && last_print_script_ == src_script &&
+                    last_print_pos_ == src_pos) {
+                    was_read = last_print_was_read_;
+                } else {
+                    was_read = read_history_.Contains(src_script, src_pos);
+                    last_print_script_ = src_script;
+                    last_print_pos_ = src_pos;
+                    last_print_was_read_ = was_read;
+                    last_print_valid_ = true;
+                }
+                sysvals_["status.alreadyread"] = was_read ? "1" : "0";
+            }
+        }
+    }
     std::string replacement;
     if (apply_filter) {
         const int filtered = FilterTag(tag, attrs, &replacement);

@@ -491,6 +491,10 @@ private:
     bool page_has_text_ = false;
     bool page_has_gated_read_ = false;
     bool page_was_read_ = false;
+    std::string last_print_script_;
+    uint32_t last_print_pos_ = 0;
+    bool last_print_valid_ = false;
+    bool last_print_was_read_ = false;
     std::map<std::string, std::vector<std::pair<std::string, std::string>>> auto_events_;
     // Generic setonX/delonX registry for handler kinds without dedicated state
     // (backlog/commandskip/controlskip/dirchg/hide/windowbutton ...).

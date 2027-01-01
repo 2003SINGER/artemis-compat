@@ -437,6 +437,72 @@ void RunCoreTests(const fs::path &pack_path, const fs::path &root) {
         }
     }
 #endif
+
+    // 10. setTagFilter print sees pre-mark s.status.alreadyread (0 first visit, 1 second visit).
+    {
+        const fs::path filter_dir = root / "filter_alreadyread";
+        fs::create_directories(filter_dir);
+        {
+            Session s;
+            Check(s.Open(pack_path.string(), filter_dir), "open filter session 1");
+            s.lua.DoString(
+                "_filter_ar = {}\n"
+                "e:setTagFilter({\n"
+                "  print = function(e, p)\n"
+                "    table.insert(_filter_ar, tostring(e:var('s.status.alreadyread')))\n"
+                "    e:tag{'print', data=p.data}\n"
+                "    return true\n"
+                "  end\n"
+                "})\n",
+                "install_print_filter");
+            Check(s.runner.Jump("script/a.iet", "start"), "filter enter a:start");
+            s.StepFrame(); // visits A line 2 (unread -> filter sees "0", then marks read)
+            Check(s.lua.DoString("assert(#_filter_ar == 1 and _filter_ar[1] == '0', 'got=' .. tostring(_filter_ar[1]))",
+                                 "assert_filter_first"),
+                  "print filter sees s.status.alreadyread==0 on first visit");
+            s.lua.SaveReadHistory();
+        }
+        {
+            Session s;
+            Check(s.Open(pack_path.string(), filter_dir), "open filter session 2");
+            s.lua.DoString(
+                "_filter_ar = {}\n"
+                "e:setTagFilter({\n"
+                "  print = function(e, p)\n"
+                "    table.insert(_filter_ar, tostring(e:var('s.status.alreadyread')))\n"
+                "    e:tag{'print', data=p.data}\n"
+                "    return true\n"
+                "  end\n"
+                "})\n",
+                "install_print_filter_2");
+            Check(s.runner.Jump("script/a.iet", "start"), "filter re-enter a:start");
+            s.StepFrame(); // visits A line 2 (already read -> filter sees "1")
+            Check(s.lua.DoString("assert(#_filter_ar == 1 and _filter_ar[1] == '1', 'got=' .. tostring(_filter_ar[1]))",
+                                 "assert_filter_second"),
+                  "print filter sees s.status.alreadyread==1 on second visit");
+        }
+    }
+
+    // 11. Enabling command skip mid-wait on an unread line must still stop and clear commandskip.
+    {
+        const fs::path midwait_dir = root / "midwait_skip";
+        fs::create_directories(midwait_dir);
+        Session s;
+        Check(s.Open(pack_path.string(), midwait_dir), "open midwait session");
+        Check(s.runner.Jump("script/a.iet", "start"), "midwait enter a:start");
+        s.StepFrame(); // reaches unread A line 2 wait with skip OFF
+        Check(s.lua.HasWaitState(), "midwait paused at A line 2");
+        const int idx_before = s.runner.CurrentIndex();
+        s.StepFrame();
+        s.StepFrame();
+        s.lua.DoString("e:tag{'skip', allow='1', unread='0'}", "midwait_skip_cfg");
+        s.lua.DoString("e:tag{'exec', command='skip', mode='1'}", "midwait_skip_on");
+        s.StepFrame();
+        s.StepFrame();
+        Check(s.lua.HasWaitState(), "midwait skip stays paused on unread line");
+        Check(s.runner.CurrentIndex() == idx_before, "midwait skip did not advance past unread line");
+        s.AssertVar("s.status.commandskip", "0", "midwait skip clears commandskip on unread line");
+    }
 }
 
 } // namespace
