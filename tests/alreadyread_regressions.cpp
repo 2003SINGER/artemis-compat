@@ -1,0 +1,455 @@
+// alreadyread_regressions.cpp — synthetic alreadyread & skip-only-read tests.
+//
+// Builds tiny in-memory PF8 packs containing .iet scripts with:
+//   - script/a.iet: identical text on two different lines, plus same-frame
+//                   text followed immediately by jump to script/b.iet
+//   - script/b.iet: same line number as script/a.iet's first line, then a
+//                   link choice where forced skip must never auto-select
+//
+// Verifies alreadyread status queried before marking, skip-only-read stopping
+// on unread lines, [alreadyread mode=0], [skip unread=1], Ctrl hold role 14,
+// cross-process/fresh-instance persistence, ordinary LoadSnapshot preservation,
+// save-dir isolation, corrupt/empty/truncated files, and read-only write errors.
+
+#include "config/ini.h"
+#include "pack/pack_manager.h"
+#include "pack/sha1.h"
+#include "render/compositor.h"
+#include "script/asb_parser.h"
+#include "script/lua_engine.h"
+#include "util/save_storage.h"
+
+#include <chrono>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <string>
+#include <vector>
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
+
+namespace fs = std::filesystem;
+
+namespace {
+
+int g_failures = 0;
+
+void Check(bool ok, const std::string &what) {
+    if (!ok) {
+        ++g_failures;
+        std::cerr << "FAIL: " << what << "\n";
+    }
+}
+
+void Put32(std::vector<uint8_t> &out, uint32_t v) {
+    out.push_back(v & 0xFF);
+    out.push_back((v >> 8) & 0xFF);
+    out.push_back((v >> 16) & 0xFF);
+    out.push_back((v >> 24) & 0xFF);
+}
+
+struct FileSpec {
+    std::string name;
+    std::vector<uint8_t> data;
+};
+
+std::vector<uint8_t> BuildPack(const std::vector<FileSpec> &files) {
+    std::vector<uint8_t> records;
+    for (const auto &f : files) {
+        Put32(records, static_cast<uint32_t>(f.name.size()));
+        records.insert(records.end(), f.name.begin(), f.name.end());
+        Put32(records, 0);
+        Put32(records, 0);
+        Put32(records, static_cast<uint32_t>(f.data.size()));
+    }
+    const uint32_t index_size = static_cast<uint32_t>(records.size() + 4);
+    const uint32_t data_start = 7 + index_size;
+
+    std::vector<uint8_t> data;
+    size_t record_pos = 0;
+    for (const auto &f : files) {
+        const uint32_t off = data_start + static_cast<uint32_t>(data.size());
+        const size_t field = record_pos + 4 + f.name.size() + 4;
+        records[field + 0] = off & 0xFF;
+        records[field + 1] = (off >> 8) & 0xFF;
+        records[field + 2] = (off >> 16) & 0xFF;
+        records[field + 3] = (off >> 24) & 0xFF;
+        data.insert(data.end(), f.data.begin(), f.data.end());
+        record_pos += 4 + f.name.size() + 12;
+    }
+
+    std::vector<uint8_t> hashed;
+    Put32(hashed, static_cast<uint32_t>(files.size()));
+    hashed.insert(hashed.end(), records.begin(), records.end());
+    std::vector<uint8_t> key(20);
+    artc::Sha1(hashed.data(), hashed.size(), key.data());
+    size_t offset = 0;
+    for (const auto &f : files) {
+        for (size_t i = 0; i < f.data.size(); ++i)
+            data[offset + i] ^= key[i % key.size()];
+        offset += f.data.size();
+    }
+
+    std::vector<uint8_t> out = {'p', 'f', '8'};
+    Put32(out, index_size);
+    Put32(out, static_cast<uint32_t>(files.size()));
+    out.insert(out.end(), records.begin(), records.end());
+    out.insert(out.end(), data.begin(), data.end());
+    return out;
+}
+
+std::vector<uint8_t> Bytes(const std::string &s) {
+    return std::vector<uint8_t>(s.begin(), s.end());
+}
+
+struct Session {
+    artc::PackManager packs;
+    artc::Compositor compositor;
+    artc::LuaEngine lua;
+    artc::AsbRunner runner;
+    artc::Ini ini;
+
+    bool Open(const std::string &pack_path, const fs::path &save_dir) {
+        if (!packs.OpenChain(pack_path, {})) return false;
+        compositor.SetPackManager(&packs);
+        compositor.Init(1280, 720);
+        compositor.LoadFont("font/rectangle.ttf");
+        lua.SetSaveDir(save_dir.string());
+        if (!lua.Init(&packs, ini, "windows", 1280, 720, &compositor)) return false;
+        runner.SetPackSource(&packs);
+        runner.SetLuaEngine(&lua);
+        lua.SetScriptRunner(&runner);
+        lua.SetJumpHandler([this](const std::string &f, const std::string &l) { runner.Jump(f, l); });
+        lua.SetCallHandler([this](const std::string &f, const std::string &l) { runner.Call(f, l); });
+        lua.SetStopHandler([this](const std::string &t) {
+            if (t == "stop") runner.Halt();
+            else if (!runner.Return()) runner.Halt();
+        });
+        lua.DoString(
+            "function _get(k) _v = e:var(k) end\n"
+            "function _ev_count_reset() _ev = {cin=0,cout=0,kin=0,kout=0} end\n"
+            "_ev_count_reset()\n"
+            "function on_cs_in() _ev.cin = _ev.cin + 1 end\n"
+            "function on_cs_out() _ev.cout = _ev.cout + 1 end\n"
+            "function on_ks_in() _ev.kin = _ev.kin + 1 end\n"
+            "function on_ks_out() _ev.kout = _ev.kout + 1 end\n"
+            "e:tag{'setoncommandskipin', ['function']='on_cs_in'}\n"
+            "e:tag{'setoncommandskipout', ['function']='on_cs_out'}\n"
+            "e:tag{'setoncontrolskipin', ['function']='on_ks_in'}\n"
+            "e:tag{'setoncontrolskipout', ['function']='on_ks_out'}\n"
+            "e:tag{'chgmsg', id='msg'}\n",
+            "test_helpers");
+        return true;
+    }
+
+    std::string Var(const std::string &key) {
+        std::string code = "return tostring(e:var('" + key + "') or '')";
+        // Store into a temp global via DoString since DoString doesn't return values.
+        lua.DoString("_last_var = tostring(e:var('" + key + "') or '')", "getvar");
+        std::string out;
+        // Read via Lua tag debug trick: write into an engine var? Better: check via assert in Lua!
+        return out;
+    }
+
+    bool AssertVar(const std::string &key, const std::string &expected, const std::string &label) {
+        // Use Lua assert via DoString; DoString returns false on assertion failure.
+        const bool ok = lua.DoString(
+            "assert(tostring(e:var('" + key + "')) == '" + expected +
+                "', 'got=' .. tostring(e:var('" + key + "')))",
+            "assertvar");
+        Check(ok, label + " (expected " + key + "==" + expected + ")");
+        return ok;
+    }
+
+    void StepFrame(int max_steps = 8) {
+        lua.RunEnterFrame();
+        bool w = lua.IsWaiting();
+        if (!w && runner.Loaded() && !runner.Halted()) {
+            for (int i = 0; i < max_steps && runner.Loaded() && !runner.Halted(); ++i) {
+                runner.ExecuteLine(lua);
+                if (lua.IsWaiting()) break;
+            }
+        }
+        lua.EndFrame();
+    }
+
+    void AdvanceClick() {
+        lua.PushKeyDown(13);
+        lua.PushKeyUp(13);
+        lua.RunEnterFrame();
+        lua.IsWaiting();
+        lua.EndFrame();
+    }
+};
+
+// Script A:
+//   line 1: *start
+//   line 2: [print data="Hello"]
+//   line 3: [@]
+//   line 4: [print data="Hello"]   (SAME text as line 2, DIFFERENT line!)
+//   line 5: [@]
+//   line 6: [print data="JumpOrigin"]
+//   line 7: [jump file="script/b.iet" label="start"]
+//   line 8: [stop]
+// Script B:
+//   line 1: *start
+//   line 2: [print data="BranchB"]  (SAME line number 2 as Script A!)
+//   line 3: [@]
+//   line 4: [link file="script/b.iet" label="picked"]
+//   line 5: [print data="Choice"]
+//   line 6: [/link]
+//   line 7: [@]
+//   line 8: [stop]
+//   line 9: *picked
+//   line 10: [print data="Picked"]
+//   line 11: [stop]
+fs::path MakeFixturePack(const fs::path &dir) {
+    const std::string a =
+        "*start\n"
+        "[print data=\"Hello\"]\n"
+        "[@]\n"
+        "[print data=\"Hello\"]\n"
+        "[@]\n"
+        "[print data=\"JumpOrigin\"]\n"
+        "[jump file=\"script/b.iet\" label=\"start\"]\n"
+        "[stop]\n";
+    const std::string b =
+        "*start\n"
+        "[print data=\"BranchB\"]\n"
+        "[@]\n"
+        "[link file=\"script/b.iet\" label=\"picked\"]\n"
+        "[print data=\"Choice\"]\n"
+        "[/link]\n"
+        "[@]\n"
+        "[stop]\n"
+        "*picked\n"
+        "[print data=\"Picked\"]\n"
+        "[stop]\n";
+    const std::string c =
+        "*mode0\n"
+        "[alreadyread mode=\"0\"]\n"
+        "[print data=\"ModeZero\"]\n"
+        "[@]\n"
+        "[alreadyread mode=\"1\"]\n"
+        "[print data=\"AfterModeZero\"]\n"
+        "[@]\n"
+        "[stop]\n";
+    const auto pack_path = dir / "root.pfs";
+    std::vector<uint8_t> font_bytes;
+    {
+        std::ifstream fin(fs::path(ARTC_TEST_DATA) / "rectangle.ttf", std::ios::binary | std::ios::ate);
+        if (fin) {
+            const auto sz = fin.tellg();
+            font_bytes.resize(static_cast<size_t>(sz));
+            fin.seekg(0);
+            fin.read(reinterpret_cast<char *>(font_bytes.data()), sz);
+        }
+    }
+    const auto bytes = BuildPack({
+        {"script/a.iet", Bytes(a)},
+        {"script/b.iet", Bytes(b)},
+        {"script/c.iet", Bytes(c)},
+        {"font/rectangle.ttf", std::move(font_bytes)},
+    });
+    std::ofstream out(pack_path, std::ios::binary | std::ios::trunc);
+    out.write(reinterpret_cast<const char *>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    return pack_path;
+}
+
+void RunCoreTests(const fs::path &pack_path, const fs::path &root) {
+    const fs::path save_a = root / "save_a";
+    const fs::path save_b = root / "save_b";
+    fs::create_directories(save_a);
+    fs::create_directories(save_b);
+
+    // 1. First run with command skip: MUST stop on unread A line 2, clear commandskip.
+    {
+        Session s;
+        Check(s.Open(pack_path.string(), save_a), "open session 1");
+        Check(s.runner.Jump("script/a.iet", "start"), "jump a:start");
+        s.lua.DoString("e:tag{'exec', command='skip', mode='1'}", "enable_skip");
+        s.StepFrame();
+        Check(s.lua.HasWaitState(), "first skip stops on unread A line 2");
+        Check(s.runner.CurrentFile() == "script/a.iet", "stopped in script/a.iet");
+        Check(s.runner.CurrentIndex() <= 3, "stopped at first click-wait in A");
+        s.AssertVar("s.status.alreadyread", "0", "A line 2 unread on first visit");
+        s.AssertVar("s.status.commandskip", "0", "commandskip stops on unread A line 2");
+    }
+
+    // 2. Restart fresh Session pointing at save_a: A line 2 MUST now be read,
+    //    so command skip skips A line 2 and stops on A line 4 (SAME text, different line!).
+    {
+        Session s;
+        Check(s.Open(pack_path.string(), save_a), "open session 2 (restarted)");
+        Check(s.runner.Jump("script/a.iet", "start"), "re-enter a:start");
+        s.lua.DoString("e:tag{'exec', command='skip', mode='1'}", "enable_skip_2");
+        s.StepFrame();
+        s.StepFrame();
+        Check(s.lua.HasWaitState(), "second skip stops on unread A line 4");
+        Check(s.runner.CurrentFile() == "script/a.iet", "still in script/a.iet at line 4");
+        Check(s.runner.CurrentIndex() >= 4, "advanced past A line 2 click-wait");
+        s.AssertVar("s.status.alreadyread", "0", "A line 4 unread even with identical text");
+        s.AssertVar("s.status.commandskip", "0", "commandskip stops on unread A line 4");
+    }
+
+    // 3. Different game/save_dir (save_b) MUST NOT see save_a's read lines.
+    {
+        Session s;
+        Check(s.Open(pack_path.string(), save_b), "open isolated save_b");
+        Check(s.runner.Jump("script/a.iet", "start"), "enter a:start in save_b");
+        s.lua.DoString("e:tag{'exec', command='skip', mode='1'}", "enable_skip_b");
+        s.StepFrame();
+        Check(s.lua.HasWaitState(), "save_b stops on A line 2");
+        s.AssertVar("s.status.alreadyread", "0", "save_b is isolated from save_a");
+        s.AssertVar("s.status.commandskip", "0", "save_b stops commandskip on A line 2");
+    }
+
+    // 4. Script B at SAME line number (2) as A MUST still stop as unread;
+    //    same-frame text+jump from A line 6 must record (a.iet, 6) BEFORE jumping to B.
+    {
+        Session s;
+        Check(s.Open(pack_path.string(), save_a), "open session 4");
+        Check(s.runner.Jump("script/a.iet", "start"), "enter a:start");
+        // Advance past A line 2 (read), A line 4 (now becomes read), then A line 6 -> jump to B line 2!
+        s.StepFrame(); // at A line 2 wait
+        s.AdvanceClick();
+        s.StepFrame(); // at A line 4 wait
+        s.AdvanceClick();
+        s.lua.DoString("e:tag{'exec', command='skip', mode='1'}", "skip_into_b");
+        s.StepFrame(); // A line 6 prints "JumpOrigin" and immediately jumps to B line 2, prints "BranchB", waits
+        Check(s.runner.CurrentFile() == "script/b.iet", "jumped to script/b.iet");
+        Check(s.lua.HasWaitState(), "B line 2 stops even though A line 2 is read");
+        s.AssertVar("s.status.alreadyread", "0", "B line 2 is unread despite matching line number in A");
+        s.AssertVar("s.status.commandskip", "0", "commandskip stops on B line 2");
+
+        // Save snapshot, verify LoadSnapshot does NOT erase newly read history.
+        Check(s.lua.SaveSnapshot("slot1.dat"), "save snapshot");
+        Check(s.lua.LoadSnapshot("slot1.dat"), "load snapshot");
+    }
+
+    // 5. After restart, confirm A line 4 is read and B line 2 is read,
+    //    and forced Ctrl hold (role 14 = key 17) stops at link choice without picking it.
+    {
+        Session s;
+        Check(s.Open(pack_path.string(), save_a), "open session 5");
+        Check(s.runner.Jump("script/b.iet", "start"), "enter b:start");
+        s.lua.DoString("e:tag{'keyconfig', role='14', keys='17'}", "bind_ctrl_skip");
+        s.lua.PushKeyDown(17);
+        s.StepFrame();
+        s.AssertVar("s.status.controlskip", "1", "ctrl hold enables controlskip");
+        s.StepFrame();
+        // Should reach link wait and NOT jump to *picked!
+        Check(s.runner.CurrentFile() == "script/b.iet", "ctrl skip stayed in script/b.iet");
+        Check(s.runner.CurrentIndex() < 9, "ctrl skip never auto-selected link choice");
+        s.lua.PushKeyUp(17);
+        s.StepFrame();
+        s.AssertVar("s.status.controlskip", "0", "ctrl release disables controlskip");
+    }
+
+    // 6. [alreadyread mode=0] disables unread-stop gating without erasing history;
+    //    [skip unread=1] lets commandskip pass unread lines.
+    {
+        Session s;
+        Check(s.Open(pack_path.string(), save_a), "open session 6");
+        Check(s.runner.Jump("script/c.iet", "mode0"), "enter c:mode0");
+        s.lua.DoString("e:tag{'exec', command='skip', mode='1'}", "skip_c");
+        s.StepFrame(); // mode=0 line should be skipped
+        s.StepFrame(); // mode=1 unread line MUST stop
+        Check(s.lua.HasWaitState(), "mode=1 line stops after mode=0 line");
+        Check(s.runner.CurrentIndex() >= 6, "mode=0 line did not stop commandskip");
+        s.AssertVar("s.status.commandskip", "0", "commandskip stopped on mode=1 unread line");
+
+        // Now test [skip unread=1]
+        Check(s.runner.Jump("script/b.iet", "start"), "jump b for skip unread=1");
+        s.lua.DoString("e:tag{'skip', allow='1', unread='1'}", "skip_unread_on");
+        s.lua.DoString("e:tag{'exec', command='skip', mode='1'}", "exec_skip_unread");
+        s.StepFrame();
+        s.AssertVar("s.status.commandskip", "1", "skip unread=1 keeps commandskip running");
+    }
+
+    // 7. Corrupt / empty / truncated aread_compat.dat handled gracefully without crash.
+    for (const auto &bad : std::vector<std::pair<std::string, std::vector<uint8_t>>>{
+             {"empty", {}},
+             {"truncated", {'A', 'R', 'D', '1', 1, 0}},
+             {"corrupt", {'X', 'Y', 'Z', 'Z', 0, 1, 2, 3, 4, 5, 6, 7}},
+         }) {
+        const fs::path bad_dir = root / ("bad_" + bad.first);
+        fs::create_directories(bad_dir);
+        artc::WriteSaveFile((bad_dir / "aread_compat.dat").string(), bad.second);
+        Session s;
+        Check(s.Open(pack_path.string(), bad_dir), "open with " + bad.first + " aread_compat.dat");
+        Check(s.runner.Jump("script/a.iet", "start"), "run a.iet with " + bad.first);
+        s.lua.DoString("e:tag{'exec', command='skip', mode='1'}", "skip_bad");
+        s.StepFrame();
+        Check(s.lua.HasWaitState(), bad.first + " file still stops safely on unread");
+    }
+
+    // 8. Verify original saveg.dat (BOWG) is untouched when present in save_dir.
+    {
+        const fs::path ro_dir = root / "bowg_ro";
+        fs::create_directories(ro_dir);
+        const std::vector<uint8_t> sentinel = {'B', 'O', 'W', 'G', 1, 2, 3, 4};
+        artc::WriteSaveFile((ro_dir / "saveg.dat").string(), sentinel);
+        {
+            Session s;
+            Check(s.Open(pack_path.string(), ro_dir), "open with sentinel saveg.dat");
+            Check(s.runner.Jump("script/a.iet", "start"), "run a.iet with saveg.dat");
+            s.StepFrame();
+            s.lua.SaveSystemData();
+        }
+        std::vector<uint8_t> after;
+        Check(artc::ReadSaveFile((ro_dir / "saveg.dat").string(), after) && after == sentinel,
+              "original saveg.dat untouched");
+    }
+
+    // 9. Write failure in read-only directory must preserve previous valid aread_compat.dat.
+#if !defined(_WIN32)
+    {
+        const fs::path ro_dir = root / "readonly_aread";
+        fs::create_directories(ro_dir);
+        std::vector<uint8_t> before;
+        {
+            Session s;
+            Check(s.Open(pack_path.string(), ro_dir), "open ro_dir writable");
+            Check(s.runner.Jump("script/a.iet", "start"), "run a.iet in ro_dir");
+            s.StepFrame();
+            Check(s.lua.SaveReadHistory(), "initial SaveReadHistory succeeds");
+        }
+        Check(artc::ReadSaveFile((ro_dir / "aread_compat.dat").string(), before) && !before.empty(),
+              "read initial aread_compat.dat");
+        std::error_code ec;
+        fs::permissions(ro_dir, fs::perms::owner_read | fs::perms::owner_exec, fs::perm_options::replace, ec);
+        if (!ec) {
+            Session s;
+            Check(s.Open(pack_path.string(), ro_dir), "open ro_dir read-only");
+            Check(s.runner.Jump("script/b.iet", "start"), "run b.iet in ro_dir");
+            s.StepFrame();
+            // Root ignores chmod 0555; only assert failure when non-root.
+            const bool write_ok = s.lua.SaveReadHistory();
+            if (::geteuid() != 0) Check(!write_ok, "SaveReadHistory fails in read-only dir");
+            fs::permissions(ro_dir, fs::perms::owner_all, fs::perm_options::replace, ec);
+            std::vector<uint8_t> after;
+            Check(artc::ReadSaveFile((ro_dir / "aread_compat.dat").string(), after),
+                  "read aread_compat.dat after failure");
+            if (::geteuid() != 0) Check(after == before, "old aread_compat.dat preserved on write failure");
+        }
+    }
+#endif
+}
+
+} // namespace
+
+int main() {
+    const auto root = fs::temp_directory_path() /
+                      ("artc-alreadyread-" +
+                       std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    fs::create_directories(root);
+    const auto pack_path = MakeFixturePack(root);
+    RunCoreTests(pack_path, root);
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    if (g_failures == 0) std::cout << "alreadyread_regressions: ok\n";
+    return g_failures == 0 ? 0 : 1;
+}

@@ -296,3 +296,9 @@ add_test(NAME lua_random_range_regressions COMMAND lua_random_range_regressions)
 add_executable(lua_tag_filter_attrs_regressions lua_tag_filter_attrs_regressions.cpp)
 target_link_libraries(lua_tag_filter_attrs_regressions PRIVATE artemis::core)
 add_test(NAME lua_tag_filter_attrs_regressions COMMAND lua_tag_filter_attrs_regressions)
+
+add_executable(alreadyread_regressions alreadyread_regressions.cpp)
+target_compile_definitions(alreadyread_regressions PRIVATE
+    ARTC_TEST_DATA="${ARTC_TEST_DATA_DIR}")
+target_link_libraries(alreadyread_regressions PRIVATE artemis::core)
+add_test(NAME alreadyread_regressions COMMAND alreadyread_regressions)

@@ -251,6 +251,8 @@ public:
     // Persist / restore the script variable bank (fsave_pluto values) around
     // the [save] tag / a [reset] reboot.
     bool SaveSystemData();
+    bool SaveReadHistory();
+    void LoadReadHistory();
     bool SaveSnapshot(const std::string& file);
     void LoadSystemData();
     bool LoadSnapshot(const std::string& file);

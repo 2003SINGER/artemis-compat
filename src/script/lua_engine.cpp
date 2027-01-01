@@ -687,6 +687,7 @@ LuaEngine *LuaEngine::Self(lua_State *L) {
 }
 
 LuaEngine::~LuaEngine() {
+    if (read_history_dirty_ && !save_dir_.empty()) SaveReadHistory();
     // EngineContext retires the runner before closing Lua. Finalizers may
     // still query the live bridge, but must not reach that destroyed runner
     // through either the wait poll or a captured native flow callback.
@@ -2135,15 +2136,52 @@ void LuaEngine::SetSaveDir(const std::string &dir) {
     sysvals_["savepath"] = dir;
     if (compositor_) compositor_->SetSaveDirectory(dir);
 }
+bool LuaEngine::SaveReadHistory() {
+    if (save_dir_.empty()) return false;
+    const auto path = SavePath(save_dir_, "aread_compat.dat");
+    if (path.empty()) return false;
+    std::vector<uint8_t> bytes;
+    if (!read_history_.Encode(bytes) || !WriteSaveFile(path, bytes)) {
+        Log(kLogError, "save: cannot write read history " + path);
+        return false;
+    }
+    read_history_dirty_ = false;
+    return true;
+}
+
+void LuaEngine::LoadReadHistory() {
+    read_history_.Clear();
+    read_history_dirty_ = false;
+    if (save_dir_.empty()) return;
+    const auto path = SavePath(save_dir_, "aread_compat.dat");
+    if (path.empty()) return;
+    std::vector<uint8_t> bytes;
+    if (!ReadSaveFile(path, bytes)) {
+        std::error_code ec;
+        if (std::filesystem::exists(path, ec) || ec) {
+            Log(kLogWarn, "save: cannot read read history " + path);
+        }
+        return;
+    }
+    ReadHistory next;
+    if (!ReadHistory::Decode(bytes, next)) {
+        Log(kLogWarn, "save: invalid read history " + path + "; starting empty");
+        return;
+    }
+    read_history_ = std::move(next);
+}
+
 bool LuaEngine::SaveSystemData() {
     VariableBank items;for(const auto& kv:vars_)if(kv.first.rfind("t.",0)!=0)items.insert(kv);
     std::vector<uint8_t> bytes;const auto path=SavePath(save_dir_,"system.dat");
     if(!EncodeVariableBank(items,false,bytes) || !WriteSaveFile(path,bytes)) {
         Log(kLogError,"save: cannot write system bank "+path);return false;
     }
+    if (read_history_dirty_ && !SaveReadHistory()) return false;
     return true;
 }
 void LuaEngine::LoadSystemData() {
+    LoadReadHistory();
     VariableBank next;std::vector<uint8_t> bytes;const auto path=SavePath(save_dir_,"system.dat");
     std::string error,source=path;
     if(ReadSaveFile(path,bytes)) {
@@ -2171,7 +2209,7 @@ bool LuaEngine::SaveSnapshot(const std::string& file) {
     const auto path=SavePath(save_dir_,file);
     const auto handler=event_handlers_.find("onSave");
     if(path.empty() || path==SavePath(save_dir_,"system.dat") || path==SavePath(save_dir_,"saveg.dat") ||
-       saving_) {
+       path==SavePath(save_dir_,"aread_compat.dat") || saving_) {
         Log(kLogError,"save: checkpoint needs a valid slot");return false;
     }
     // Legacy IET games issue [save file=...] without an onSave callback.
