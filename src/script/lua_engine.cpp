@@ -2297,6 +2297,8 @@ bool LuaEngine::LoadSnapshot(const std::string& file) {
         }
         advance(LoadPhase::RestoreData);
         tag_queue_.clear();SuspendWait();SetAutoMode(false);
+        page_has_text_ = page_has_gated_read_ = page_was_read_ = false;
+        last_print_valid_ = false;
         save_image_={};
         videos_.clear();emotes_.clear();if(audio_)audio_->StopAll();if(sounds_)sounds_->Reset();
         onsoundfinish_.clear();pending_click_=false;drag_id_.clear();lyevents_.clear();

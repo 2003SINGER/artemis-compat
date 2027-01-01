@@ -21,12 +21,15 @@
 
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <string>
 #include <vector>
 #if !defined(_WIN32)
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 
@@ -324,6 +327,22 @@ void RunCoreTests(const fs::path &pack_path, const fs::path &root) {
         s.AssertVar("s.status.alreadyread", "0", "B line 2 is unread despite matching line number in A");
         s.AssertVar("s.status.commandskip", "0", "commandskip stops on B line 2");
 
+        // Save snapshot at A line 4 (before B line 2 is read), then advance to
+        // B line 2 so B line 2 becomes read, then LoadSnapshot("slot1.dat")
+        // (ordinary load/rollback) and assert B line 2 is STILL marked read.
+        Check(s.lua.SaveSnapshot("slot_before_b.dat"), "save snapshot before B");
+        s.runner.Jump("script/b.iet", "start");
+        s.StepFrame(); // visits B line 2 -> marks (b.iet, 2) read
+        Check(s.lua.HasWaitState(), "visited B line 2 before rollback");
+        Check(s.lua.LoadSnapshot("slot_before_b.dat"), "load snapshot before B (rollback)");
+        s.runner.Jump("script/b.iet", "start");
+        s.lua.DoString("e:tag{'exec', command='skip', mode='1'}", "skip_b_after_rollback");
+        s.StepFrame();
+        // B line 2 is already read, so commandskip skips right past B line 2
+        // and stops at B line 4 (link choice, index >= 3).
+        Check(s.runner.CurrentIndex() >= 3, "commandskip skips B line 2 after LoadSnapshot rollback");
+        s.lua.DoString("e:tag{'exec', command='skip', mode='0'}", "stop_skip_after_rollback");
+
         // Save snapshot, verify LoadSnapshot does NOT erase newly read history.
         Check(s.lua.SaveSnapshot("slot1.dat"), "save snapshot");
         Check(s.lua.LoadSnapshot("slot1.dat"), "load snapshot");
@@ -505,15 +524,71 @@ void RunCoreTests(const fs::path &pack_path, const fs::path &root) {
     }
 }
 
+#if !defined(_WIN32)
+int RunChildVerifyRestart(const std::string &pack_path, const std::string &save_dir) {
+    Session s;
+    Check(s.Open(pack_path, save_dir), "child open session");
+    Check(s.runner.Jump("script/a.iet", "start"), "child re-enter a:start");
+    s.lua.DoString("e:tag{'exec', command='skip', mode='1'}", "child_enable_skip");
+    s.StepFrame(); // skips read A line 2
+    s.StepFrame(); // stops at unread A line 4
+    Check(s.lua.HasWaitState(), "child stops at unread A line 4");
+    Check(s.runner.CurrentFile() == "script/a.iet", "child still in script/a.iet");
+    Check(s.runner.CurrentIndex() >= 4, "child skipped past A line 2");
+    s.AssertVar("s.status.alreadyread", "0", "child A line 4 unread");
+    s.AssertVar("s.status.commandskip", "0", "child clears commandskip on A line 4");
+    return g_failures == 0 ? 0 : 1;
+}
+
+void RunCrossProcessTest(const char *self_exe, const fs::path &pack_path, const fs::path &root) {
+    const fs::path xproc_dir = root / "crossproc_save";
+    fs::create_directories(xproc_dir);
+    {
+        Session s;
+        Check(s.Open(pack_path.string(), xproc_dir), "xproc parent open");
+        Check(s.runner.Jump("script/a.iet", "start"), "xproc parent jump a:start");
+        s.StepFrame(); // visits A line 2 and marks it read
+        Check(s.lua.SaveReadHistory(), "xproc parent SaveReadHistory");
+    }
+    const pid_t pid = ::fork();
+    if (pid == 0) {
+        char *args[] = {
+            const_cast<char *>(self_exe),
+            const_cast<char *>("--child-verify-restart"),
+            const_cast<char *>(pack_path.c_str()),
+            const_cast<char *>(xproc_dir.c_str()),
+            nullptr,
+        };
+        ::execv(self_exe, args);
+        ::_exit(127);
+    }
+    int status = 0;
+    const bool waited = (pid > 0) && (::waitpid(pid, &status, 0) == pid);
+    Check(waited && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+          "xproc child process verifies persisted read history");
+}
+#endif
+
 } // namespace
 
-int main() {
+int main(int argc, char **argv) {
+#if !defined(_WIN32)
+    if (argc == 4 && std::strcmp(argv[1], "--child-verify-restart") == 0) {
+        return RunChildVerifyRestart(argv[2], argv[3]);
+    }
+#else
+    (void)argc;
+    (void)argv;
+#endif
     const auto root = fs::temp_directory_path() /
                       ("artc-alreadyread-" +
                        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     fs::create_directories(root);
     const auto pack_path = MakeFixturePack(root);
     RunCoreTests(pack_path, root);
+#if !defined(_WIN32)
+    RunCrossProcessTest(argv[0], pack_path, root);
+#endif
     std::error_code ec;
     fs::remove_all(root, ec);
     if (g_failures == 0) std::cout << "alreadyread_regressions: ok\n";
