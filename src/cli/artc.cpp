@@ -9,6 +9,7 @@
 #include "core/engine_context.h"
 #include "log/logger.h"
 #include "pack/pack_manager.h"
+#include "pack/portable_layout.h"
 #include "pack/psb.h"
 #include "render/emote_model.h"
 #include "script/lua_engine.h"
@@ -27,7 +28,9 @@ using namespace artc;
 namespace artc {
 int RunDrive(const std::string &pack, const std::string &osName, int frames,
              const std::vector<std::string> &tapSpecs,
-             const std::vector<std::string> &asserts);
+             const std::vector<std::string> &asserts,
+             const std::string &saveDir,
+             const PortableOptions *portable = nullptr);
 } // namespace artc
 
 namespace {
@@ -45,6 +48,9 @@ int Usage() {
         "  artc psb     <pack> <name>                  dump a PSB tree / E-mote info\n"
         "  artc drive   <pack> [--os android|windows] [--frames N]\n"
         "                       [--tap x,y@frame ...] [--journey title|prologue]\n"
+        "                       [--save-dir DIR]\n"
+        "                       [--portable-root DIR [--platform P] [--device D]\n"
+        "                        [--patch DIR ...] [--game-dir DIR]]\n"
         "                       [--assert SUBSTR ...]  host frame-loop harness\n");
     return 2;
 }
@@ -52,8 +58,57 @@ int Usage() {
 } // namespace
 
 int main(int argc, char **argv) {
-    if (argc < 3) return Usage();
+    if (argc < 2) return Usage();
     const std::string cmd = argv[1];
+
+    // The frame-loop harness accepts a portable root instead of a direct pack.
+    // The launcher chooses platform/device/patch order; this convenience CLI
+    // maps flags directly to PortableOptions.
+    if (cmd == "drive") {
+        std::string pack, os_name = "windows", journey, save_dir;
+        std::string portable_root, platform, device, game_dir;
+        std::vector<std::string> taps, asserts, patch_dirs;
+        int frames = 3000;
+        for (int i = 2; i < argc; ++i) {
+            const std::string a = argv[i];
+            if (a == "--os" && i + 1 < argc) os_name = argv[++i];
+            else if (a == "--frames" && i + 1 < argc) frames = std::atoi(argv[++i]);
+            else if (a == "--tap" && i + 1 < argc) taps.emplace_back(argv[++i]);
+            else if (a == "--assert" && i + 1 < argc) asserts.emplace_back(argv[++i]);
+            else if (a == "--journey" && i + 1 < argc) journey = argv[++i];
+            else if (a == "--save-dir" && i + 1 < argc) save_dir = argv[++i];
+            else if (a == "--portable-root" && i + 1 < argc) portable_root = argv[++i];
+            else if (a == "--platform" && i + 1 < argc) platform = argv[++i];
+            else if (a == "--device" && i + 1 < argc) device = argv[++i];
+            else if (a == "--game-dir" && i + 1 < argc) game_dir = argv[++i];
+            else if (a == "--patch" && i + 1 < argc) patch_dirs.emplace_back(argv[++i]);
+            else if (a == "--key" && i + 1 < argc) ++i;
+            else if (!a.empty() && a[0] != '-') pack = a;
+        }
+        if (!journey.empty()) {
+            int end = journey == "title" ? 700 : journey == "prologue" ? 2200 : 0;
+            if (end == 0) {
+                std::fprintf(stderr, "unknown journey: %s\n", journey.c_str());
+                return 2;
+            }
+            for (int f = 20; f <= end; f += 60)
+                taps.push_back("640,400@" + std::to_string(f));
+        }
+        if (!portable_root.empty()) {
+            PortableOptions options;
+            options.root = portable_root;
+            options.platform = platform.empty() ? os_name : platform;
+            options.device = device;
+            options.game_dir = game_dir;
+            options.save_dir = save_dir;
+            options.patch_dirs = patch_dirs;
+            return RunDrive({}, os_name, frames, taps, asserts, save_dir, &options);
+        }
+        if (pack.empty()) return Usage();
+        return RunDrive(pack, os_name, frames, taps, asserts, save_dir);
+    }
+
+    if (argc < 3) return Usage();
     const std::string pack = argv[2];
 
     std::string key_hex, name, out_path, os_name = "windows";
@@ -62,6 +117,7 @@ int main(int argc, char **argv) {
     std::vector<std::string> taps;
     std::vector<std::string> asserts;
     std::string journey;
+    std::string save_dir;
     for (int i = 3; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--key" && i + 1 < argc) { key_hex = argv[++i]; have_key = true; }
@@ -71,6 +127,7 @@ int main(int argc, char **argv) {
         else if (a == "--tap" && i + 1 < argc) { taps.emplace_back(argv[++i]); }
         else if (a == "--assert" && i + 1 < argc) { asserts.emplace_back(argv[++i]); }
         else if (a == "--journey" && i + 1 < argc) { journey = argv[++i]; }
+        else if (a == "--save-dir" && i + 1 < argc) { save_dir = argv[++i]; }
         else name = a;
     }
     // Deterministic journey presets: advance the common flows with periodic
@@ -154,10 +211,6 @@ int main(int argc, char **argv) {
             std::printf("]\n");
         }
         return 0;
-    }
-
-    if (cmd == "drive") {
-        return RunDrive(pack, os_name, frames, taps, asserts);
     }
 
     if (cmd == "psb") {

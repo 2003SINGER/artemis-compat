@@ -5,6 +5,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #if !defined(_WIN32)
 #include <fcntl.h>
 #include <unistd.h>
@@ -43,7 +44,10 @@ bool Pf8Reader::ReadAt(uint64_t offset, void *buf, size_t len) const {
     }
     return true;
 #else
-    FILE *fp = std::fopen(path_.c_str(), "rb");
+    // Engine paths are UTF-8; Windows' narrow fopen uses the ANSI code page.
+    // Convert through the filesystem path so Chinese/Japanese/space paths work.
+    const std::wstring wide = std::filesystem::u8path(path_).wstring();
+    FILE *fp = _wfopen(wide.c_str(), L"rb");
     if (!fp) return false;
     if (std::fseek(fp, static_cast<long>(offset), SEEK_SET) != 0) {
         std::fclose(fp);

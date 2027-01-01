@@ -26,7 +26,9 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <chrono>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -59,7 +61,9 @@ static bool ParseTap(const std::string &s, DriveTap *out) {
 
 int RunDrive(const std::string &pack, const std::string &osName, int frames,
              const std::vector<std::string> &tapSpecs,
-             const std::vector<std::string> &asserts) {
+             const std::vector<std::string> &asserts,
+             const std::string &saveDir,
+             const PortableOptions *portable) {
     // Capture engine output so the run can be asserted deterministically.
     std::vector<std::string> captured;
     SetLogSink([&captured](int, const std::string &msg) { captured.push_back(msg); });
@@ -76,22 +80,25 @@ int RunDrive(const std::string &pack, const std::string &osName, int frames,
     // Single assembly point: EngineContext owns packs/ini/audio/compositor/
     // lua/runner (the CLI host runs the compositor's no-GL stub path).
     auto ctx = std::make_unique<EngineContext>();
-    if (!ctx->Open(pack, osName, {})) {
-        Log(kLogError, "OpenChain failed: " + pack);
+    const bool opened = portable
+        ? ctx->OpenPortable(*portable, osName, {})
+        : ctx->Open(pack, osName, {}, saveDir);
+    if (!opened) {
+        Log(kLogError, "OpenChain failed: " +
+                           (portable ? portable->root : pack));
         return 1;
     }
-    // Stage resolution from the level default (kept in ANDROID on all titles);
-    // the osName above only selects framework behavior, not the surface size.
+    // Stage resolution follows the selected host OS section in system.ini.
     const int stage_w = ctx->stageW();
     const int stage_h = ctx->stageH();
 
-    Log(kLogInfo, "drive: pack=" + pack + " os=" + osName + " stage=" +
+    Log(kLogInfo, "drive: pack=" + ctx->packs().PackPath() + " os=" + osName + " stage=" +
                       std::to_string(stage_w) + "x" + std::to_string(stage_h) +
                       " frames=" + std::to_string(frames) +
                       " taps=" + std::to_string(taps.size()));
 
-    // Save location = the game directory (next to the pack), like the engine
-    // writes system.dat beside root.pfs.
+    // Save location = --save-dir when given, otherwise the game directory
+    // (next to the pack), like the engine writes system.dat beside root.pfs.
     Log(kLogInfo, "drive: save dir=" + ctx->saveDir());
 
     // Boot state lives in the context so a [reset] tag can tear the session
@@ -130,29 +137,18 @@ int RunDrive(const std::string &pack, const std::string &osName, int frames,
     // ---- frame loop (mirrors native_activity.cpp EngineThreadMain) ----
     bool waited = false;
     int engages = 0;
+    // Headless WSL runs otherwise execute 100k+ frames/sec, so real-time
+    // timed waits (trans/wait time=…) never expire. This opt-in pacing keeps
+    // the harness clock aligned with the host clock; native hosts never set it.
+    int frame_sleep_ms = 0;
+    if (const char *s = std::getenv("ARTC_FRAME_SLEEP_MS"))
+        frame_sleep_ms = std::atoi(s);
     // Drain the enqueueTag queue at a command boundary (after each script
-    // command AND after input-dispatched calllua). The original engine
-    // processes the queue right after every command; a queued "wait" (from
-    // eqwait) engages the wait here, which stops further draining.
+    // command AND after input-dispatched calllua). The runner implements the
+    // queued-call barrier so tags belonging to the caller's continuation wait
+    // until a queued call returns.
     auto drain = [&]() {
-        while (lua && !lua->IsWaiting() && lua->HasQueuedTag()) {
-            std::string name;
-            std::vector<std::pair<std::string, std::string>> attrs;
-            if (!lua->PopQueuedTag(&name, &attrs)) break;
-            if (name == "jump" || name == "call") {
-                std::string file, label;
-                for (const auto &kv : attrs) {
-                    if (kv.first == "file") file = kv.second;
-                    else if (kv.first == "label") label = kv.second;
-                }
-                Log(kLogInfo, "queued [" + name + "] file=" + file +
-                                  " label=" + label);
-                if (name == "call") runner->Call(file, label);
-                else runner->Jump(file, label);
-            } else {
-                lua->DispatchTag(name, attrs, false);
-            }
-        }
+        if (lua && runner) runner->DrainQueuedTags(*lua);
     };
     for (int frame = 0; frame < frames; ++frame) {
         // 0) [reset] tag → engine reboot (re-run the boot chain)
@@ -251,6 +247,8 @@ int RunDrive(const std::string &pack, const std::string &osName, int frames,
 
         // 7) clear per-frame input edges
         lua->EndFrame();
+        if (frame_sleep_ms > 0)
+            std::this_thread::sleep_for(std::chrono::milliseconds(frame_sleep_ms));
     }
 
     Log(kLogInfo, "drive: end frames=" + std::to_string(frames) +

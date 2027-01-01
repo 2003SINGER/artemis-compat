@@ -173,6 +173,88 @@ int main() {
         Check(ctx.Start(false) && ctx.BootFramework(), "session reboots after finalizer teardown");
     }
     ctx.Shutdown();
+    // Unified boot ordering: system_initlua enqueues system-script calls and
+    // starts an estag-style direct call. The estag chain must finish before
+    // the queued calls, and all of them before the following system_starting
+    // calllua resumes. This is the ART-01 boot shape without game data.
+    const auto queuepack = root / "boot-queue";
+    fs::create_directories(queuepack);
+    write(queuepack, {
+        {"system.ini", "[WINDOWS]\nWIDTH=1920\nHEIGHT=1080\n"
+                       "[ANDROID]\nWIDTH=1280\nHEIGHT=720\n"},
+        {"system/first.iet", R"BOOT([lua]
+function system_initlua(engine)
+    e = engine
+end
+function boot_ready(e)
+    e:tag{"var", name="t.ready", data="1"}
+end
+function boot_cache(e, p)
+    e:tag{"var", name="t."..p.what, data="1"}
+end
+function boot_init(e)
+    e:enqueueTag{"call", file="system/ui.asb", label="last"}
+    e:enqueueTag{"call", file="system/save.asb", label="last"}
+    e:enqueueTag{"call", file="system/script.asb", label="last"}
+    e:tag{"call", file="system/script.asb", label="estag03"}
+end
+function system_starting(e)
+    assert(e:var("t.ready") == "1", "estag chain did not run first")
+    assert(e:var("t.cache_ui") == "1", "queued ui cache call did not run")
+    assert(e:var("t.cache_save") == "1", "queued save cache call did not run")
+    assert(e:var("t.cache_script") == "1", "queued script cache call did not run")
+    e:tag{"var", name="t.started", data="1"}
+end
+function boot_after(e)
+    assert(e:var("t.started") == "1", "system_starting did not run")
+    e:tag{"var", name="t.after", data="1"}
+end
+[/lua]
+[calllua function="system_initlua"]
+[calllua function="boot_init"]
+[calllua function="system_starting"]
+[calllua function="boot_after"]
+[stop]
+)BOOT"},
+        {"system/ui.asb", "*last\n[calllua function=\"boot_cache\" what=\"cache_ui\"]\n[return]\n"},
+        {"system/save.asb", "*last\n[calllua function=\"boot_cache\" what=\"cache_save\"]\n[return]\n"},
+        {"system/script.asb", "*estag03\n[calllua function=\"boot_ready\"]\n[return]\n"
+                              "*last\n[calllua function=\"boot_cache\" what=\"cache_script\"]\n[return]\n"},
+    });
+    Check(ctx.Open(queuepack.string(), "windows"), "open synthetic boot-queue pack");
+    Check(ctx.stageW() == 1920 && ctx.stageH() == 1080,
+          "windows section selects the desktop stage");
+    const bool queued_boot = ctx.Start(false) && ctx.BootFramework();
+    Check(queued_boot, "unified boot completes synthetic queue chain");
+    if (queued_boot) {
+        Check(ctx.lua().DoString(R"(
+            assert(e:var("t.ready") == "1" and e:var("t.started") == "1" and
+                   e:var("t.after") == "1" and e:var("t.cache_ui") == "1" and
+                   e:var("t.cache_save") == "1" and e:var("t.cache_script") == "1")
+            local utf8 = string.char(0xE3, 0x83, 0x86, 0xE3, 0x82, 0xB9, 0xE3, 0x83, 0x88)
+            local sjis = e:convertEncoding{from="utf8", to="sjis", source=utf8}
+            assert(sjis == string.char(0x83, 0x65, 0x83, 0x58, 0x83, 0x67))
+            assert(e:convertEncoding{from="sjis", to="utf8", source=sjis} == utf8)
+            assert(e:convertEncoding{from="", to="utf8", source=sjis} == utf8)
+            assert(e:convertEncoding{from="utf8", to="bogus", source="abc"} == "abc")
+            assert(e:var("g.never_set") == "0")
+            assert(e:var("t.never_set") == "")
+            assert(e:var("save.never_set") == "")
+            e:tag{"var", name="s.llp64", data="0"}
+            assert(e:var("s.llp64") == "1")
+        )", "boot queue + encoding + var semantics"),
+              "unified boot drains estag/queued calls before system_starting; "
+              "convertEncoding and e:var bank defaults match native semantics");
+    }
+    ctx.Shutdown();
+    {
+        artc::EngineContext android_ctx;
+        Check(android_ctx.Open(queuepack.string(), "android"),
+              "open pack for android stage");
+        Check(android_ctx.stageW() == 1280 && android_ctx.stageH() == 720,
+              "android section selects the mobile stage");
+        android_ctx.Shutdown();
+    }
     fs::remove_all(root);
     return failures ? 1 : 0;
 }

@@ -7,7 +7,6 @@
 #include "pack/pack_manager.h"
 #include "render/compositor.h"
 #include "script/asb_parser.h"
-#include "script/iet_interpreter.h"
 #include "script/lua_engine.h"
 
 #include <algorithm>
@@ -54,12 +53,14 @@ std::string EngineContext::ResolvePack(const std::string &data_dir,
             if (EndsWith(ToLower(name), ".pfs")) packs.push_back(data_dir + "/" + name);
         }
     } else {
-    if (!fs::is_directory(data_dir)) return data_dir;
-    for (const auto &e : fs::directory_iterator(data_dir)) {
-        if (e.is_regular_file() &&
-            EndsWith(ToLower(e.path().filename().string()), ".pfs"))
-            packs.push_back(e.path().string());
-    }
+        const fs::path dir = fs::u8path(data_dir);
+        std::error_code ec;
+        if (!fs::is_directory(dir, ec)) return data_dir;
+        for (const auto &e : fs::directory_iterator(dir, ec)) {
+            if (e.is_regular_file(ec) &&
+                EndsWith(ToLower(e.path().filename().generic_u8string()), ".pfs"))
+                packs.push_back(e.path().generic_u8string());
+        }
     }
     if (packs.empty()) return {};
     std::sort(packs.begin(), packs.end(), [](const std::string &a, const std::string &b) {
@@ -71,11 +72,15 @@ std::string EngineContext::ResolvePack(const std::string &data_dir,
     return packs.front();
 }
 
-// Stage size lives in the ANDROID section on every tested title; WINDOWS is
-// the historical fallback.
 int EngineContext::StageInt(const char *key, int fallback) const {
-    int v = ini_.GetInt("ANDROID", key, 0);
-    if (v <= 0) v = ini_.GetInt("WINDOWS", key, 0);
+    // Stage geometry follows the host OS section so a desktop pack keeps its
+    // native design resolution (assets and script coordinates are authored
+    // for it). Packs without the requested section still fall back to the
+    // other platform's values that every host used to get unconditionally.
+    const char *preferred = (os_id_ == "windows") ? "WINDOWS" : "ANDROID";
+    const char *secondary = (os_id_ == "windows") ? "ANDROID" : "WINDOWS";
+    int v = ini_.GetInt(preferred, key, 0);
+    if (v <= 0) v = ini_.GetInt(secondary, key, 0);
     return v > 0 ? v : fallback;
 }
 
@@ -94,6 +99,14 @@ bool EngineContext::Open(const std::string &data_dir, const std::string &os_id,
                          const std::vector<uint8_t> &explicit_key,
                          const std::string &save_dir,
                          const PackManager::FileProvider &provider) {
+    return Open(data_dir, os_id, explicit_key, save_dir, provider, {});
+}
+
+bool EngineContext::Open(const std::string &data_dir, const std::string &os_id,
+                         const std::vector<uint8_t> &explicit_key,
+                         const std::string &save_dir,
+                         const PackManager::FileProvider &provider,
+                         const std::vector<PackManager::Overlay> &overlays) {
     os_id_ = os_id;
     if (packs_) return true;  // keep the current chain until Shutdown()
     const std::string pack = ResolvePack(data_dir, provider.list ? &provider : nullptr);
@@ -101,9 +114,11 @@ bool EngineContext::Open(const std::string &data_dir, const std::string &os_id,
         Log(kLogError, "engine: no .pfs pack at " + data_dir);
         return false;
     }
-    save_dir_ = save_dir.empty() ? fs::path(pack).parent_path().string() : save_dir;
+    save_dir_ = save_dir.empty()
+                    ? fs::u8path(pack).parent_path().generic_u8string()
+                    : save_dir;
     packs_ = std::make_unique<PackManager>();
-    if (!packs_->OpenChain(pack, explicit_key, provider)) {
+    if (!packs_->OpenChain(pack, explicit_key, provider, overlays)) {
         Log(kLogError, "engine: cannot open pack chain: " + pack);
         Shutdown();
         return false;
@@ -125,6 +140,34 @@ bool EngineContext::Open(const std::string &data_dir, const std::string &os_id,
     stage_h_ = std::max(1, StageInt("HEIGHT", 720));
     Log(kLogInfo, "engine: pack=" + pack + " os=" + os_id_ + " stage=" +
                       std::to_string(stage_w_) + "x" + std::to_string(stage_h_));
+    Log(kLogInfo, "engine: save dir=" + save_dir_);
+    for (size_t i = 0; i < overlays.size(); ++i)
+        Log(kLogInfo, "engine: overlay[" + std::to_string(i) + "]=" +
+                          overlays[i].label + " path=" + overlays[i].root);
+    return true;
+}
+
+bool EngineContext::OpenPortable(const PortableOptions &options,
+                                 const std::string &os_id,
+                                 const std::vector<uint8_t> &explicit_key) {
+    if (packs_) {
+        Log(kLogError, "portable: EngineContext is already open; Shutdown first");
+        return false;
+    }
+    PortableLayout layout;
+    std::string error;
+    if (!PortableLayout::Discover(options, &layout, &error)) {
+        Log(kLogError, "portable: " + error);
+        return false;
+    }
+    layout.LogSummary();
+    std::vector<PackManager::Overlay> overlays;
+    overlays.reserve(layout.overlayLayers().size());
+    for (const auto &layer : layout.overlayLayers())
+        overlays.push_back({layer.label, layer.path});
+    if (!Open(layout.gameDir(), os_id, explicit_key, layout.saveDir(), {}, overlays))
+        return false;
+    portable_layout_ = std::make_unique<PortableLayout>(std::move(layout));
     return true;
 }
 
@@ -158,40 +201,16 @@ bool EngineContext::BootFramework(bool drain_boot_queue) {
         Log(kLogError, "engine: BootFramework() before Start()");
         return false;
     }
+    (void)drain_boot_queue;
     runner_ = std::make_unique<AsbRunner>();
     runner_->SetPackSource(packs_.get());
     runner_->SetLuaEngine(lua_.get());
-
-    IetRunner iet(packs_.get(), lua_.get());
-    if (!iet.Run("system/first.iet")) {
-        Log(kLogError, "engine: system/first.iet missing; boot aborted");
-        return false;
-    }
-    // Park the script runner on the boot script so bare-label tags queued by
-    // the boot chain resolve in first.iet (see AsbRunner::LoadBootAnchor).
-    runner_->LoadBootAnchor("system/first.iet");
-    // CLI harness order: drain the boot jumps before the frame-loop handlers
-    // exist (the estag03 "call" is user-triggered and is not queued here).
-    if (drain_boot_queue) {
-        while (lua_->HasQueuedTag()) {
-            std::string name;
-            std::vector<std::pair<std::string, std::string>> attrs;
-            if (!lua_->PopQueuedTag(&name, &attrs)) break;
-            if (name == "jump") {
-                std::string file, label;
-                for (const auto &kv : attrs) {
-                    if (kv.first == "file") file = kv.second;
-                    else if (kv.first == "label") label = kv.second;
-                }
-                Log(kLogInfo, "boot queued [" + name + "] file=" + file +
-                                  " label=" + label);
-                runner_->Jump(file, label);
-            } else {
-                lua_->DispatchTag(name, attrs, false);
-            }
-        }
-    }
-
+    // Install the control-flow hooks before any boot Lua or queued tag runs.
+    // The original interpreter executes first.iet in the same engine as ASB
+    // scripts and drains e:tag/e:enqueueTag at every command boundary; the
+    // old separate linear IetRunner could not preserve queued call/return
+    // ordering (art frameworks enqueue system script calls and estag chains
+    // from system_initlua and expect them to finish before system_starting).
     lua_->SetScriptRunner(runner_.get());
     AsbRunner *r = runner_.get();
     lua_->SetJumpHandler([r](const std::string &file, const std::string &label) {
@@ -209,6 +228,26 @@ bool EngineContext::BootFramework(bool drain_boot_queue) {
         }
         if (!r->Return()) r->Halt();
     });
+
+    if (!runner_->LoadBootAnchor("system/first.iet")) {
+        Log(kLogError, "engine: system/first.iet missing; boot aborted");
+        return false;
+    }
+    // Execute first.iet from the beginning (pre-*top setup included), exactly
+    // like the linear boot interpreter did, but through the unified runner so
+    // queued calls/jumps and estag chains are honored at command boundaries.
+    // Stop at the first wait so the host frame loop can pace the rest.
+    runner_->JumpTo("");
+    constexpr int kMaxBootSteps = 1000000;
+    int boot_steps = 0;
+    while (runner_->Loaded() && !runner_->Halted() && !lua_->IsWaiting()) {
+        runner_->ExecuteLine(*lua_);
+        runner_->DrainQueuedTags(*lua_);
+        if (++boot_steps > kMaxBootSteps) {
+            Log(kLogError, "engine: boot step limit reached; pausing boot");
+            break;
+        }
+    }
     Log(kLogInfo, "engine: boot sequence finished");
     return true;
 }
@@ -226,6 +265,7 @@ void EngineContext::ResetSession() {
 void EngineContext::Shutdown() {
     if (Current() == this) SetCurrent(nullptr);
     ResetSession();
+    portable_layout_.reset();
     if (compositor_) {
         compositor_->Shutdown();
         compositor_.reset();
