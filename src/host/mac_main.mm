@@ -6,7 +6,7 @@
 // NSTimer. Mouse/keyboard events feed the same normalized input model as the
 // Android JNI host, so the button/lyevent flow behaves identically.
 //
-//   artemis-mac <game-dir|pack.pfs> [--os windows|android]
+//   artemis-mac <game-dir|pack.pfs> [--os windows|android] [--scheduled-boot] [--zero-if-unset g.name]
 //
 // The compositor is compiled with ARTC_HAS_GLES for this target; the GLES2
 // calls are mapped onto desktop GL by render/gles2_headers.h and the GLSL ES
@@ -118,6 +118,8 @@ struct Engine {
 
     std::unique_ptr<artc::EngineContext> ctx;
     int stage_w = 1280, stage_h = 720;
+    std::string zero_if_unset;
+    bool scheduled_boot = false;
     bool booted = false;
     uint64_t drawn_rev = ~0ull;   // redraw gate: last presented layer revision
     bool exit_requested = false;
@@ -169,6 +171,8 @@ struct Engine {
     bool Boot() {
         if (!ctx || !ctx->Start()) return false;
 
+        if (!zero_if_unset.empty()) ctx->lua().DefaultVariable(zero_if_unset, "0");
+
         // Native [dialog] host box: message-only alert, yes/no confirm, or
         // text input depending on the tag attributes set by the framework.
         ctx->lua().SetDialogHandler([](artc::DialogRequest &req) -> bool {
@@ -209,7 +213,7 @@ struct Engine {
             g_dialog_open = NO;
             return accepted;
         });
-        if (!ctx->BootFramework()) return false;
+        if (!ctx->BootFramework(false, scheduled_boot)) return false;
         booted = true;
         return true;
     }
@@ -558,7 +562,7 @@ int main(int argc, char **argv) {
     @autoreleasepool {
         if (argc < 2 || std::strcmp(argv[1], "--help") == 0) {
             std::fprintf(stderr,
-                         "usage: artemis-mac <game-dir|pack.pfs> [--os windows|android]\n"
+                         "usage: artemis-mac <game-dir|pack.pfs> [--os windows|android] [--scheduled-boot] [--zero-if-unset g.name]\n"
                          "  [--save-dir path] [--frames N | --exit-at-frame N]\n"
                          "  [--tap x,y@frame]... [--snapshot out.png@frame]...\n"
                          "Frames are positive, 1-based; exit follows snapshots at frame N.\n"
@@ -569,6 +573,8 @@ int main(int argc, char **argv) {
         }
         std::string game_path = argv[1];
         std::string os = "windows";
+        bool scheduled_boot = false;
+        std::string zero_if_unset;
         std::string save_dir;
         auto bad = [](const std::string &message) {
             std::fprintf(stderr, "artemis-mac: %s\n", message.c_str());
@@ -577,13 +583,18 @@ int main(int argc, char **argv) {
         if (game_path.rfind("--", 0) == 0) return bad("expected game path, got option: " + game_path);
         for (int i = 2; i < argc; ++i) {
             const std::string option = argv[i];
-            if (option != "--os" && option != "--save-dir" && option != "--tap" &&
+            if (option == "--scheduled-boot") { scheduled_boot = true; continue; }
+            if (option != "--zero-if-unset" && option != "--os" && option != "--save-dir" && option != "--tap" &&
                 option != "--snapshot" && option != "--frames" && option != "--exit-at-frame")
                 return bad("unknown option: " + option);
             if (i + 1 >= argc || !*argv[i + 1] || std::strncmp(argv[i + 1], "--", 2) == 0)
                 return bad("missing value for " + option);
             const std::string value = argv[++i];
-            if (option == "--os") {
+            if (option == "--zero-if-unset") {
+                if (value.rfind("g.", 0) != 0 || value.size() == 2 || !zero_if_unset.empty())
+                    return bad("expected a single g. variable");
+                zero_if_unset = value;
+            } else if (option == "--os") {
                 if (value != "windows" && value != "android") return bad("invalid --os: " + value);
                 os = value;
             } else if (option == "--save-dir") {
@@ -625,6 +636,8 @@ int main(int argc, char **argv) {
             if (g_exit_at_frame && snapshot.frame > g_exit_at_frame) return bad("snapshot is after exit frame");
 
         auto engine = std::make_unique<Engine>();
+        engine->zero_if_unset = zero_if_unset;
+        engine->scheduled_boot = scheduled_boot;
         if (!engine->Open(game_path, os, save_dir)) {
             engine->exit_code = 1;
             engine->FinishAcceptance();

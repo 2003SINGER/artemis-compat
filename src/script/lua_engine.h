@@ -69,6 +69,10 @@ public:
     bool DispatchTag(const std::string &tag,
                      const std::vector<std::pair<std::string, std::string>> &attrs,
                      bool apply_filter = true);
+    // Set only absent variables after restoring the save bank.
+    void DefaultVariable(const std::string &name, const std::string &value) {
+        vars_.emplace(name, value);
+    }
     std::string ResolveValue(const std::string& value) const;
 
     // Macro variable scopes (text .iet KAG-style macros): the script runner

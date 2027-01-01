@@ -1,6 +1,7 @@
 #include "core/engine_context.h"
 #include "render/compositor.h"
 #include "script/lua_engine.h"
+#include "script/asb_parser.h"
 #include "pack/pack_manager.h"
 #include "pack/sha1.h"
 #include <chrono>
@@ -137,6 +138,30 @@ int main() {
     Check(ctx.BootFramework(), "protected callback failure does not abort the boot interpreter");
     Check(ctx.lua().DoString("assert(after_sysvo_error==29)", "boot callback boundary"),
           "boot instructions after a callback failure still execute");
+    ctx.Shutdown();
+    const auto scheduled = root / "scheduled";
+    fs::create_directories(scheduled);
+    write(scheduled, {{"system/first.iet", R"(*top
+[lua]
+function first(e)
+    e:tag{ "call", file="init.iet", label="init" }
+end
+function second(e)
+    after_init = initialized and e:var("g.flag") == "1"
+end
+[/lua]
+[calllua function=first]
+[calllua function=second]
+[stop]
+)"}, {"init.iet", "*init\n[lua]\ninitialized=true\n[/lua]\n[return]\n"}});
+    Check(ctx.Open(scheduled.string(), "windows") && ctx.Start(false), "open scheduled boot");
+    ctx.lua().DefaultVariable("g.flag", "1");
+    ctx.lua().DefaultVariable("g.flag", "0");
+    Check(ctx.BootFramework(false, true), "start on first.iet top");
+    for (int i = 0; i < 32 && !ctx.runner().Halted(); ++i)
+        ctx.runner().ExecuteLine(ctx.lua());
+    Check(ctx.lua().DoString("assert(after_init)", "scheduled startup"),
+          "boot subroutine returns before next callback and preserves variables");
     ctx.Shutdown();
     // ResetSession retires the runner before lua_close executes __gc.
     // Finalizers may query the bridge but must not invoke retired flow hooks.

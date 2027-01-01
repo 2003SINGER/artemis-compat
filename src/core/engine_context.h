@@ -67,7 +67,7 @@ public:
     // queued boot *jumps* (the game_start entry) execute immediately, before
     // the handlers are installed; interactive hosts let their frame loop drain
     // instead.
-    bool BootFramework(bool drain_boot_queue = false);
+    bool BootFramework(bool drain_boot_queue = false, bool scheduled_boot = false);
 
     // Open + Start + BootFramework, for hosts that boot in one shot.
     bool Boot(const std::string &data_dir, const std::string &os_id,

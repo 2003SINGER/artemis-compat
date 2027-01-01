@@ -1,10 +1,10 @@
-# artemis-compat · X55
+# artemis-compat · X55 / macOS
 
 Linux integration fork of [SIRENA-Core/artemis-compat](https://github.com/SIRENA-Core/artemis-compat). Each change below can be reviewed independently against the same upstream snapshot.
 
 用 `x55/main` 测试六项改动组合后的行为。要复现原版，请切回 `main`（`f5b0c73`）。[原版说明与接入指南](README.upstream.md) · [许可证](LICENSE)
 
-同一目录约定 · [yuris-kernel](https://github.com/2003SINGER/yuris-kernel/blob/dev/portable-launcher/README.md) · [krkrsdl2](https://github.com/2003SINGER/krkrsdl2/blob/dev/portable-kag/README.md) · [artemis-compat](https://github.com/2003SINGER/artemis-compat/blob/docs/portable-games/README.md)
+同一目录约定 · [yuris-kernel](https://github.com/2003SINGER/yuris-kernel/blob/dev/portable-launcher/README.md) · [krkrsdl2](https://github.com/2003SINGER/krkrsdl2/blob/dev/portable-kag/README.md) · [artemis-compat](https://github.com/2003SINGER/artemis-compat/blob/dev/macos-portable/README.md)
 
 ## Windows 从这里开始 · Artemis
 
@@ -16,7 +16,23 @@ artemis-mac "$ROOT/Game/root.pfs" --save-dir "$ROOT/Save"
 
 `--os windows` 选择游戏脚本看到的平台，无法据此判断 Windows 宿主支持哪些命令行参数。PC 端先用独立测试档验证保存和重载，再把实际支持的参数接入启动器。需要覆盖包内文件时，在资源查找层验证同名文件的优先级和缺失回退，保持原 PFS 完整。
 
-目前两款 Artemis 游戏只整理了 `Game/` 和 `Save/`。Windows 运行时由 PC 端推进，尚未做单作 .app 验收。下方 Linux 组合测试的覆盖范围限于列出的用例。
+## macOS 单作启动器
+
+`dev/macos-portable` 复用 Cocoa 宿主。准备 Xcode 命令行工具、CMake、Python 3、pkg-config 和 FFmpeg。下面的 `ROOT` 是包含 `Game/` 的游戏目录。`BUILD` 放在仓库外。
+
+```sh
+cmake -S . -B "$BUILD" -DCMAKE_BUILD_TYPE=Release -DARTC_BUILD_TESTS=ON -DARTC_BUILD_MAC_HOST=ON
+cmake --build "$BUILD" -j6
+ctest --test-dir "$BUILD" --output-on-failure
+python3 tools/macos/portable.py "$ROOT" "$BUILD/artemis-mac" --id mygame --pack root.pfs
+"$ROOT/$(basename "$ROOT").app/Contents/MacOS/Launcher" --check-paths
+```
+
+可用 `--icon 图标.png` 指定本地图片。[构建器](tools/macos/portable.py) 会拒绝覆盖已有应用。启动器按自身位置找 `Game/<包名>` 和 `Save/`，自动创建存档目录。移动时保留原包旁的编号补丁和视频。应用采用本地签名，动态链接构建机的 FFmpeg，换 Mac 需核对 `otool -L` 显示的依赖。外层 `Patches/` 仍属设计方案。
+
+- 《野良与皇女与流浪猫之心 2》HARUKAZE 版使用 `root.pfs`。已验证片头、标题、Start、点击推进和中文对白。移动到带空格的中文路径后，重启成功读取 `Save/system.dat`。剧情存档跨端互读未验收。
+- Kissrim 使用 `Kissrim.pfs` 和原有 `.000`、`.040`。实验参数 `--scheduled-boot` 通过帧循环执行首个 IET，使初始化子程序先返回。`--zero-if-unset g.win32x64` 只在变量缺失时补零。两项默认关闭，可传给构建器或 Mac 宿主。此样本通过存档初始化后在认证脚本中请求退出，另有着色器编译报错，尚不可玩。X55 的 batch4 宿主与此构建有差异。
+
 
 ## 便携游戏目录
 
