@@ -271,6 +271,9 @@ public:
     // ReleaseGl) so the bridge can skip the expensive frame readback when
     // nothing changed since the last presented frame.
     uint64_t Revision() const { return revision_; }
+    // Monotonic count of SetText calls, used by the host to yield script
+    // stepping after a heavy text update so per-glyph timing starts cleanly.
+    uint64_t TextSerial() const { return text_serial_; }
 
     // ---- KrKr2-Next: tweens ([lytween]) and transitions ([trans]) ----
     // Time base: milliseconds on a monotonic clock supplied by the host
@@ -377,6 +380,7 @@ private:
     DrawOrderScratch draw_order_scratch_;
     double PendingAnimationMsImpl(double now_ms, bool blocking_only) const;
     uint64_t revision_ = 0;
+    uint64_t text_serial_ = 0;
     struct GlProgram {
         uint32_t program = 0;
         int a_pos = -1, a_uv = -1, a_opacity = -1;

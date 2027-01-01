@@ -1484,6 +1484,7 @@ bool Compositor::SetText(const std::string &id, const std::string &text,
                          const std::map<std::string, std::string>& style,
                          const std::vector<TextRuby>& ruby) {
     ++revision_;
+    ++text_serial_;
     if (text.empty()) {
         for (auto& l : layers_) if (l.id == id) {
             l.glyphs.clear(); l.text.clear();
@@ -2526,6 +2527,7 @@ bool Compositor::SetText(const std::string &id, const std::string &text,
                          const std::map<std::string, std::string>& style,
                          const std::vector<TextRuby>& ruby) {
     ++revision_;
+    ++text_serial_;
     if (text.empty()) return false;
     const auto save_style = [&](Layer& layer) {
         layer.text = text;
