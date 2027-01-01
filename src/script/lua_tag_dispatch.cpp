@@ -152,8 +152,8 @@ LuaEngine::TagTable() {
         {"writebacklog", &LuaEngine::TagNoOp},   {"rclick", &LuaEngine::TagNoOp},
         {"sysshow", &LuaEngine::TagNoOp},         {"syshide", &LuaEngine::TagNoOp},
         {"loadmask", &LuaEngine::TagNoOp},        {"alldelete", &LuaEngine::TagNoOp},
-        // Gap: autoskip_disable semantics remain unverified against official games.
-        {"repeatedly", &LuaEngine::TagNoOp},      {"autoskip_disable", &LuaEngine::TagNoOp},
+        {"autoskip_disable", &LuaEngine::TagAutoSkipDisable},
+        {"repeatedly", &LuaEngine::TagNoOp},
         {"macroadd", &LuaEngine::TagNoOp},        {"macrodel", &LuaEngine::TagNoOp},
         {"loading", &LuaEngine::TagNoOp},         {"saving", &LuaEngine::TagNoOp},
         // message-layer text pipeline

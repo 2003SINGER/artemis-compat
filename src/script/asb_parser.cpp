@@ -244,6 +244,7 @@ bool AsbRunner::Call(const std::string &file, const std::string &label) {
     const size_t depth = callstack_.size();
     const bool event_wait_was_valid = event_wait_valid_;
     LuaEngine::WaitState caller_wait{};
+    bool barrier_pushed = false;
     if (push) {
         Frame frame{current_file_, resume, halted_, lua_, {}};
         // The caller's wait travels with the frame and is handed back when
@@ -257,6 +258,17 @@ bool AsbRunner::Call(const std::string &file, const std::string &label) {
             event_wait_valid_ = false;
         }
         callstack_.push_back(std::move(frame));
+        if (lua_) {
+            // Queue semantics: tags already waiting when a call starts belong
+            // to the caller's continuation. Defer them until this frame (and
+            // any nested frames) returns; tags the callee enqueues run first.
+            std::vector<LuaEngine::QueuedTag> deferred = lua_->TakeQueuedTags();
+            if (!deferred.empty()) {
+                queued_call_barriers_.push_back(
+                    {callstack_.size(), std::move(deferred)});
+                barrier_pushed = true;
+            }
+        }
     }
     const bool result = Jump(file, label);
     // Jump can fail (missing/malformed image) or accept an unresolved bare
@@ -265,6 +277,12 @@ bool AsbRunner::Call(const std::string &file, const std::string &label) {
     // Lua runs, so its re-entrant stack changes are never rolled back here.
     if (push && flow_revision_ == revision && callstack_.size() == depth + 1) {
         callstack_.pop_back();
+        if (barrier_pushed && !queued_call_barriers_.empty() &&
+            queued_call_barriers_.back().stack_depth == depth + 1) {
+            auto barrier = std::move(queued_call_barriers_.back());
+            queued_call_barriers_.pop_back();
+            if (lua_) lua_->RestoreQueuedTags(std::move(barrier.deferred));
+        }
         event_wait_valid_ = event_wait_was_valid;
         if (lua_) lua_->RestoreWait(caller_wait);
     }
@@ -286,19 +304,62 @@ bool AsbRunner::Return() {
         std::vector<uint8_t> image;
         if (!packs_ || !packs_->Read(top.file, image)) {
             Log(kLogError, "asb: cannot reload caller script: " + top.file);
+            RestoreCompletedQueuedBarriers();
             return false;
         }
-        if (!Load(image, "")) return false;
+        if (!Load(image, "")) {
+            RestoreCompletedQueuedBarriers();
+            return false;
+        }
         current_file_ = top.file;
         Log(kLogInfo, "asb: return to " + top.file + " line " + std::to_string(top.pc));
     }
-    if (top.pc >= script_.lines.size()) return false;
+    if (top.pc >= script_.lines.size()) {
+        RestoreCompletedQueuedBarriers();
+        return false;
+    }
     pc_ = top.pc;
     pc_pending_ = true;
     ++flow_revision_;
     halted_ = top.halted;
     if (top.lua) top.lua->RestoreWait(top.wait);
+    RestoreCompletedQueuedBarriers();
     return true;
+}
+
+void AsbRunner::RestoreCompletedQueuedBarriers() {
+    // A barrier is complete once the frame it was attached to (and any nested
+    // frames) has returned. Restore deferred continuation tags at the back so
+    // commands produced by the callee still execute first.
+    while (!queued_call_barriers_.empty() &&
+           queued_call_barriers_.back().stack_depth > callstack_.size()) {
+        auto barrier = std::move(queued_call_barriers_.back());
+        queued_call_barriers_.pop_back();
+        if (lua_) lua_->RestoreQueuedTags(std::move(barrier.deferred));
+    }
+}
+
+bool AsbRunner::DrainQueuedTags(LuaEngine &lua) {
+    bool processed = false;
+    while (!lua.IsWaiting() && lua.HasQueuedTag()) {
+        std::string name;
+        std::vector<std::pair<std::string, std::string>> attrs;
+        if (!lua.PopQueuedTag(&name, &attrs)) break;
+        processed = true;
+        if (name == "jump" || name == "call") {
+            std::string file, label;
+            for (const auto &kv : attrs) {
+                if (kv.first == "file") file = kv.second;
+                else if (kv.first == "label") label = kv.second;
+            }
+            Log(kLogInfo, "queued [" + name + "] file=" + file + " label=" + label);
+            if (name == "call") Call(file, label);
+            else Jump(file, label);
+        } else {
+            lua.DispatchTag(name, attrs, false);
+        }
+    }
+    return processed;
 }
 
 uint64_t AsbRunner::BeginEvent(LuaEngine& lua) {
@@ -316,6 +377,7 @@ uint64_t AsbRunner::BeginEvent(LuaEngine& lua) {
 
 void AsbRunner::DiscardFlow() {
     callstack_.clear();
+    queued_call_barriers_.clear();
     debug_skip_active_ = false;
     debug_skip_target_ = 0;
     event_entry_=0;
@@ -684,12 +746,21 @@ bool AsbRunner::ExecuteOneLine(LuaEngine& lua) {
     const std::string prev_dispatch_script = dispatch_script_;
     const uint32_t prev_dispatch_line = dispatch_line_;
     if (!callstack_.empty() && callstack_.back().macro_scope) {
-        for (size_t i = callstack_.size(); i > 0; --i) {
-            const auto &f = callstack_[i - 1];
-            if (!f.macro_scope && !f.file.empty()) {
-                dispatch_script_ = f.file;
-                dispatch_line_ = static_cast<uint32_t>(f.pc + 1);
-                break;
+        const auto &top = callstack_.back();
+        if (!top.site_script.empty() && top.site_pos > 0) {
+            dispatch_script_ = top.site_script;
+            dispatch_line_ = top.site_pos;
+        } else {
+            // Restored/legacy frame without a captured site: derive a stable
+            // 1-based instruction position from the non-macro caller's resume
+            // cursor. (f.pc is already the next instruction after the call.)
+            for (size_t i = callstack_.size(); i > 0; --i) {
+                const auto &f = callstack_[i - 1];
+                if (!f.macro_scope && !f.file.empty()) {
+                    dispatch_script_ = f.file;
+                    dispatch_line_ = static_cast<uint32_t>(f.pc);
+                    break;
+                }
             }
         }
     } else {
@@ -779,12 +850,18 @@ bool AsbRunner::ExecuteOneLine(LuaEngine& lua) {
             if (macro_file.empty()) macro_file = current_file_;
             lua.PushVarScope(line.attrs);
             const size_t depth = callstack_.size();
+            const std::string site_script = dispatch_script_;
+            const uint32_t site_pos = dispatch_line_;
             if (!Call(macro_file, line.command)) {
                 lua.PopVarScope();
                 Halt();
                 return false;
             }
-            if (callstack_.size() > depth) callstack_.back().macro_scope = true;
+            if (callstack_.size() > depth) {
+                callstack_.back().macro_scope = true;
+                callstack_.back().site_script = site_script;
+                callstack_.back().site_pos = site_pos;
+            }
             return true;
         }
         lua.DispatchTag(line.command, line.attrs);

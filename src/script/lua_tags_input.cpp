@@ -40,6 +40,18 @@ bool LuaEngine::TagSkip(const std::string &tag, TagAttrs &m) {
     return true;
 }
 
+// [autoskip_disable] — script-level safety switch: cancel an active auto-play
+// and command-skip mode. Permission bits (allow=) are left intact so a later
+// framework toggle can re-enable them; control skip (Ctrl) is a separate
+// input-owned mode and is not cleared here.
+bool LuaEngine::TagAutoSkipDisable(const std::string &tag, TagAttrs &m) {
+    (void)tag;
+    (void)m;
+    SetAutoMode(false);
+    SetCommandSkip(false);
+    return true;
+}
+
 bool LuaEngine::TagAlreadyRead(const std::string &tag, TagAttrs &m) {
     if (m.count("mode")) already_read_enabled_ = m["mode"] != "0";
     return true;

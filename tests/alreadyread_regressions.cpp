@@ -239,6 +239,29 @@ fs::path MakeFixturePack(const fs::path &dir) {
         "[print data=\"AfterModeZero\"]\n"
         "[@]\n"
         "[stop]\n";
+    const std::string macro_page =
+        "*start\n"
+        "[mprint]\n"
+        "[print data=\"NextLine\"]\n"
+        "[@]\n"
+        "[stop]\n"
+        "*mprint\n"
+        "[print data=\"MacroText\"]\n"
+        "[if estimate=\"$t.stopmacro == 1\"]\n"
+        "[stop]\n"
+        "[/if]\n"
+        "[return]\n";
+    const std::string mixed_read =
+        "*start\n"
+        "[print data=\"ReadText\"]\n"
+        "[@]\n"
+        "[return]\n";
+    const std::string mixed =
+        "*start\n"
+        "[print data=\"UnreadText\"]\n"
+        "[call file=\"script/mixed_read.iet\" label=\"start\"]\n"
+        "[@]\n"
+        "[stop]\n";
     const auto pack_path = dir / "root.pfs";
     std::vector<uint8_t> font_bytes;
     {
@@ -256,6 +279,9 @@ fs::path MakeFixturePack(const fs::path &dir) {
         {"script/a.iet", Bytes(a)},
         {"script/b.iet", Bytes(b)},
         {"script/c.iet", Bytes(c)},
+        {"script/macro_page.iet", Bytes(macro_page)},
+        {"script/mixed.iet", Bytes(mixed)},
+        {"script/mixed_read.iet", Bytes(mixed_read)},
         {"font/rectangle.ttf", std::move(font_bytes)},
     });
     std::ofstream out(pack_path, std::ios::binary | std::ios::trunc);
@@ -523,6 +549,67 @@ void RunCoreTests(const fs::path &pack_path, const fs::path &root) {
         Check(s.lua.HasWaitState(), "midwait skip stays paused on unread line");
         Check(s.runner.CurrentIndex() == idx_before, "midwait skip did not advance past unread line");
         s.AssertVar("s.status.commandskip", "0", "midwait skip clears commandskip on unread line");
+    }
+
+    // 12. A print inside a text macro attributes read tracking to the CALLER
+    //     line, not to the instruction after the call. First run stops inside
+    //     the macro after printing; second run enables command skip: the print
+    //     on the following line is still unread and must stop skip.
+    {
+        const fs::path macro_dir = root / "macro_identity";
+        fs::create_directories(macro_dir);
+        {
+            Session s;
+            Check(s.Open(pack_path.string(), macro_dir), "open macro session 1");
+            Check(s.lua.DoString("e:tag{'var', name='t.stopmacro', data='1'}", "macro stop flag"),
+                  "set macro stop flag");
+            Check(s.runner.Jump("script/macro_page.iet", "start"), "enter macro page 1");
+            s.StepFrame(16);
+            Check(s.runner.Halted(), "first macro run stops inside the macro");
+            Check(s.lua.SaveReadHistory(), "save macro read history");
+        }
+        {
+            Session s;
+            Check(s.Open(pack_path.string(), macro_dir), "open macro session 2");
+            Check(s.lua.DoString("e:tag{'var', name='t.stopmacro', data='0'}", "macro continue flag"),
+                  "clear macro stop flag");
+            Check(s.runner.Jump("script/macro_page.iet", "start"), "enter macro page 2");
+            s.lua.DoString("e:tag{'exec', command='skip', mode='1'}", "enable macro skip");
+            s.StepFrame();
+            Check(s.lua.HasWaitState(), "macro print did not pre-mark the following unread line read");
+            Check(s.runner.CurrentFile() == "script/macro_page.iet",
+                  "macro skip stayed on the page script");
+            Check(s.runner.CurrentIndex() <= 4, "macro skip stopped at the following unread page");
+            s.AssertVar("s.status.commandskip", "0", "macro skip stops on the unread following line");
+        }
+    }
+
+    // 13. A page that prints an unread message and then a read message must
+    //     still stop command skip: unread observation is sticky for the page,
+    //     not overwritten by the last print.
+    {
+        const fs::path mixed_dir = root / "mixed_page";
+        fs::create_directories(mixed_dir);
+        {
+            Session s;
+            Check(s.Open(pack_path.string(), mixed_dir), "open mixed-read session 1");
+            Check(s.runner.Jump("script/mixed_read.iet", "start"), "pre-read mixed helper line");
+            s.StepFrame();
+            Check(s.lua.HasWaitState(), "pre-read helper line reached its wait");
+            Check(s.lua.SaveReadHistory(), "save mixed-read history");
+        }
+        {
+            Session s;
+            Check(s.Open(pack_path.string(), mixed_dir), "open mixed-read session 2");
+            Check(s.runner.Jump("script/mixed.iet", "start"), "enter mixed page");
+            s.lua.DoString("e:tag{'exec', command='skip', mode='1'}", "enable mixed skip");
+            s.StepFrame();
+            Check(s.lua.HasWaitState(), "mixed page stops for its unread print");
+            Check(s.runner.CurrentFile() == "script/mixed_read.iet",
+                  "mixed page waits in the inline helper's click wait");
+            Check(s.runner.CurrentIndex() <= 3, "mixed page did not skip past its click wait");
+            s.AssertVar("s.status.commandskip", "0", "mixed page clears commandskip on sticky unread");
+        }
     }
 }
 

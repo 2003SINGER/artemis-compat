@@ -121,6 +121,25 @@ public:
     bool PopQueuedTag(std::string *name,
                       std::vector<std::pair<std::string, std::string>> *attrs);
     bool HasQueuedTag() const { return !tag_queue_.empty(); }
+    using QueuedTag =
+        std::pair<std::string,
+                  std::vector<std::pair<std::string, std::string>>>;
+    // Move every pending queued tag out in FIFO order. Used by the runner's
+    // queued-call barrier: tags already waiting when a call runs belong to the
+    // caller's continuation and must be deferred until the call returns.
+    std::vector<QueuedTag> TakeQueuedTags() {
+        std::vector<QueuedTag> out;
+        out.reserve(tag_queue_.size());
+        while (!tag_queue_.empty()) {
+            out.push_back(std::move(tag_queue_.front()));
+            tag_queue_.pop_front();
+        }
+        return out;
+    }
+    // Append previously deferred tags after anything the callee enqueued.
+    void RestoreQueuedTags(std::vector<QueuedTag> tags) {
+        for (auto &tag : tags) tag_queue_.push_back(std::move(tag));
+    }
     // Peek the name of the next queued tag ("" when empty) — lets the host
     // step loop pick up eqwait's pending "wait" at a command boundary.
     std::string QueuedTagName() const {
@@ -300,6 +319,7 @@ private:
     // input / auto-mode / skip / event registries (lua_tags_input.cpp)
     bool TagAutoMode(const std::string &tag, TagAttrs &m);
     bool TagSkip(const std::string &tag, TagAttrs &m);
+    bool TagAutoSkipDisable(const std::string &tag, TagAttrs &m);
     bool TagAlreadyRead(const std::string &tag, TagAttrs &m);
     bool TagExec(const std::string &tag, TagAttrs &m);
     bool TagAutoModeEvent(const std::string &tag, TagAttrs &m);
@@ -408,7 +428,11 @@ private:
     static int l_getEmoteLayer(lua_State *L);
     static int l_getEmoteVersion(lua_State *L);
     static int l_enqueueTag(lua_State *L);
+    static int l_convertEncoding(lua_State *L);
     static int l_random(lua_State *L);
+    // Engine-owned s.* values that must never be shadowed by persisted script
+    // variables (savepath, screen size, platform/version, status.*).
+    static bool IsManagedSysKey(const std::string &name);
     static int l_getScriptStack(lua_State *L);
     static int l_getScriptWaitReason(lua_State *L);
     static int l_getScriptStatus(lua_State *L);

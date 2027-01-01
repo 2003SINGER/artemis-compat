@@ -626,6 +626,24 @@ int main(int argc, char** argv) {
         "auto stop callback fires exactly once");
     auto_script.ClickAt(10,10); auto_script.RunEnterFrame();
     Check(!auto_script.IsWaiting(), "next click advances after cancelling auto");
+    Check(auto_script.DoString(R"(
+        auto_out=0
+        e:tag{'automode', allow=1}; e:tag{'exec', command='automode', mode=1}
+        e:tag{'skip', allow=1}; e:tag{'exec', command='skip', mode=1}
+        assert(e:var('s.status.automode') == '1' and
+               e:var('s.status.commandskip') == '1')
+        e:tag{'autoskip_disable'}
+        assert(e:var('s.status.automode') == '0' and
+               e:var('s.status.commandskip') == '0')
+        assert(auto_out == 1)
+        -- Permission bits remain intact for a later framework re-enable.
+        e:tag{'exec', command='automode', mode=1}
+        e:tag{'exec', command='skip', mode=1}
+        assert(e:var('s.status.automode') == '1' and
+               e:var('s.status.commandskip') == '1')
+        e:tag{'exec', command='automode', mode=0}
+        e:tag{'exec', command='skip', mode=0}
+    )", "autoskip disable"), "autoskip_disable cancels active auto and command skip");
 
     Check(lua.DoString(R"(
         assert(e:var('unassigned_parameter') == '0')
@@ -814,6 +832,38 @@ int main(int argc, char** argv) {
     events.ClickAt(650,50); events.RunEnterFrame();
     Check(events.DoString("assert(overs==1 and qcalls==5)", "touch click"),
           "a touch click without hover still supplies its pressed rollover");
+
+    // A hovered button whose over handler was refused (framework waitflag
+    // still up in the real title flow) leaves hover_id_ cached while
+    // btn.cursor is nil. Clicking the same point must retry over; otherwise
+    // btn_clickex runs with a nil cursor and the button stays dead until the
+    // pointer leaves and re-enters.
+    add_hit_layer("500.6", "850");
+    Check(events.DoString(R"(
+        retry_overs=0; retry_clicks=0; allow_cursor=false
+        btn={cursor=nil, name='ttl1'}
+        function retry_over(e,p)
+            retry_overs=retry_overs+1
+            if allow_cursor then btn.cursor=p.key end
+        end
+        function retry_click(e,p) retry_clicks=retry_clicks+1 end
+        e:tag{'lyevent', id='500.6', type='click', handler='calllua',
+              ['function']='retry_click', key='1', over='retry_over'}
+        e:tag{'lyevent', id='500.6', type='rollover', handler='calllua',
+              ['function']='retry_over'}
+    )", "cursor retry setup"), "register retry button");
+    events.SetMousePoint(850,50);
+    Check(events.DoString("assert(retry_overs==1 and btn.cursor==nil)", "refused hover"),
+          "hover rollover runs once while cursor establishment is refused");
+    events.ClickAt(850,50); events.RunEnterFrame();
+    Check(events.DoString("assert(retry_overs==2 and retry_clicks==1 and btn.cursor==nil)",
+                          "blocked click retry"),
+          "click at the cached hover target retries the refused over handler");
+    Check(events.DoString("allow_cursor=true", "allow cursor"), "enable cursor in retry test");
+    events.ClickAt(850,50); events.RunEnterFrame();
+    Check(events.DoString("assert(btn.cursor=='1' and retry_overs==3 and retry_clicks==2)",
+                          "cursor established on retry"),
+          "retry over handler establishes btn.cursor and the click still lands");
 
     // A different click target must not leak the previous target's cursor
     // into button2_rollover. Both framework cursor spellings are cleared

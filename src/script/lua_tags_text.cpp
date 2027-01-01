@@ -215,8 +215,13 @@ bool LuaEngine::TagPrint(const std::string &tag, TagAttrs &m) {
             sysvals_["status.alreadyread"] = was_read ? "1" : "0";
             page_has_text_ = true;
             if (already_read_enabled_) {
+                // A page can print several message layers (or the same layer
+                // in chunks). Command skip must stop if ANY displayed text is
+                // unread; a later read print must not overwrite an earlier
+                // unread observation.
+                if (!page_has_gated_read_) page_was_read_ = true;
                 page_has_gated_read_ = true;
-                page_was_read_ = was_read;
+                page_was_read_ = page_was_read_ && was_read;
             }
             if (read_history_.MarkRead(src_script, src_pos)) {
                 read_history_dirty_ = true;

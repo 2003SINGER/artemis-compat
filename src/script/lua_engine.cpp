@@ -871,6 +871,7 @@ bool LuaEngine::Init(PackManager *packs, const Ini &systemIni,
         {"setEventFilter", l_setEventFilter},
         {"setEventHandler", l_setEventHandler},
         {"enqueueTag", l_enqueueTag},
+        {"convertEncoding", l_convertEncoding},
         {"bindSurfaceAsync", l_noop},
         {"isDown", l_isDown},
         {"isPush", l_isPush},
@@ -958,13 +959,27 @@ bool LuaEngine::Init(PackManager *packs, const Ini &systemIni,
 LuaEngine::LuaEngine() = default;
 
 
-// e:var(name) — script vars first, then engine system values (s.*), else ""
+bool LuaEngine::IsManagedSysKey(const std::string &name) {
+    if (name.rfind("s.", 0) != 0) return false;
+    const std::string k = name.substr(2);
+    return k == "os" || k == "savepath" || k == "datapath" ||
+           k == "screen_width" || k == "screen_height" ||
+           k == "engineversion" || k == "savedataversion" || k == "llp64" ||
+           k == "windowstouch" || k == "windowsversion" ||
+           k == "windowsfeaturelevel" || k == "current_message_layer" ||
+           k.rfind("status.", 0) == 0;
+}
+
+// e:var(name) — script vars first (except engine-owned s.* keys), then engine
+// system values, else "0" for persistent/bare banks and "" for scratch banks.
 std::string LuaEngine::ResolveValue(const std::string& value) const {
     if(value.empty() || value.front()!='$') return value;
     std::string result;
     const auto variable=[this](const std::string& name) {
-        const auto found=vars_.find(name);
-        if(found!=vars_.end()) return found->second;
+        if (!IsManagedSysKey(name)) {
+            const auto found=vars_.find(name);
+            if(found!=vars_.end()) return found->second;
+        }
         const auto key=name.compare(0,2,"s.")==0 ? name.substr(2) : name;
         const auto system=sysvals_.find(key);
         return system!=sysvals_.end() ? system->second : std::string("0");
@@ -1013,20 +1028,27 @@ void LuaEngine::ClearVarScopes() { var_scopes_.clear(); }
 int LuaEngine::l_var(lua_State *L) {
     LuaEngine *self = Self(L);
     const char *name = luaL_checkstring(L, 2);
-    auto it = self->vars_.find(name);
+    const std::string full(name);
+    const bool managed_sys = IsManagedSysKey(full);
+    auto it = managed_sys ? self->vars_.end() : self->vars_.find(full);
     if (it == self->vars_.end()) {
         // system values are stored bare ("engineversion"); the script queries
         // them with the "s." prefix ("s.engineversion")
-        std::string key(name);
+        std::string key(full);
         if (key.rfind("s.", 0) == 0) key.erase(0, 2);
         auto sit = self->sysvals_.find(key);
         Log(kLogDebug, std::string("e:var('") + name + "') -> sys " +
                            (sit == self->sysvals_.end() ? "(miss)" : sit->second));
-        // Unassigned bare tag parameters use the numeric sentinel expected
-        // by legacy parameter fallbacks. Named variable banks retain their
-        // empty-string default, and an explicitly stored empty value wins.
-        const char* missing = key.find('.') == std::string::npos &&
-                              std::string(name).rfind("s.", 0) != 0 ? "0" : "";
+        // Unassigned bare tag parameters and persistent/stack banks (g.*,
+        // st.*, f.*) return "0" in native Artemis (e.g. init.lua
+        // `e:var("g.win32x64") == "0"`, fileio.lua `fload_pluto` `p ~= "0"`,
+        // varstack.lua `e:var("st.varistack.max") + 1`). Temporary/system/save
+        // scratch keys (t.*, s.*, save.*) retain empty-string default, and an
+        // explicitly stored empty value in vars_ always wins.
+        const bool empty_default = full.rfind("s.", 0) == 0 ||
+                                   full.rfind("t.", 0) == 0 ||
+                                   full.rfind("save.", 0) == 0;
+        const char* missing = empty_default ? "" : "0";
         lua_pushstring(L, sit == self->sysvals_.end() ? missing : sit->second.c_str());
     } else {
         lua_pushlstring(L, it->second.data(),it->second.size());
@@ -1640,7 +1662,8 @@ void LuaEngine::DispatchClick(float x, float y, bool allow_fallback) {
     // rollover so the framework can establish its button cursor. HoverMove
     // already delivered it for a hovered button; do not deactivate/reactivate
     // the same framework button a second time before its click handler runs.
-    if (id != hover_id_)
+    const bool hover_over_ran = id != hover_id_;
+    if (hover_over_ran)
         for (const auto &kv : attrs) {   // over (pressed phase)
             if (kv.first != "over" || kv.second.empty()) continue;
             // The new target may belong to another button group. Clear both
@@ -1692,6 +1715,37 @@ void LuaEngine::DispatchClick(float x, float y, bool allow_fallback) {
         bool self_contained = false;
         for (const auto &kv : attrs)
             if (kv.first == "lua" && !kv.second.empty()) self_contained = true;
+        // HoverMove can have set hover_id_ while the framework's waitflag was
+        // still up: btn_over() then refused to establish btn.cursor, so the
+        // cached hover_id_ must not suppress a retry on the next click. The
+        // first click only releases the wait; without this retry every later
+        // click calls btn_clickex with a nil cursor and btn_click never runs
+        // (title START dead until the pointer leaves and re-enters).
+        if (!self_contained && !hover_over_ran) {
+            std::string event_key;
+            for (const auto &kv : attrs)
+                if (kv.first == "key") event_key = kv.second;
+            bool has_btn = false;
+            bool cursor_matches = event_key.empty();
+            if (!event_key.empty()) {
+                lua_getglobal(L_, "btn");
+                if (lua_istable(L_, -1)) {
+                    has_btn = true;
+                    lua_getfield(L_, -1, "cursor");
+                    const char *cur = lua_tostring(L_, -1);
+                    cursor_matches = cur && event_key == cur;
+                    lua_pop(L_, 1);
+                }
+                lua_pop(L_, 1);
+            }
+            if (has_btn && !cursor_matches) {
+                for (const auto &kv : attrs) {
+                    if (kv.first != "over" || kv.second.empty()) continue;
+                    CallEvent(kv.second, attrs, false);
+                    break;
+                }
+            }
+        }
         Log(kLogInfo, "click: button " + std::string(self_contained ? "handler" : "cursor-sync") +
                       " path id='" + id + "'" + (self_contained ? "" : " -> onpush key 1"));
         for (const auto &kv : attrs)     // cursor-sync (function = btn_clickex)
@@ -2529,6 +2583,84 @@ bool LuaEngine::PopQueuedTag(std::string *name,
     *attrs = std::move(tag_queue_.front().second);
     tag_queue_.pop_front();
     return true;
+}
+
+// e:convertEncoding{from=, to=, source=} — native code-page conversion.
+// The values are byte strings: SJIS bytes are not valid UTF-8 and must never
+// pass through a UTF-8 aware string type. Only the CP932/UTF-8 pair is native
+// today; unknown encodings return the source unchanged (the reference engine
+// also leaves unconvertible input alone rather than failing the script).
+int LuaEngine::l_convertEncoding(lua_State *L) {
+    if (!lua_istable(L, 2)) {
+        lua_pushliteral(L, "");
+        return 1;
+    }
+    auto field = [L](const char *key) {
+        lua_getfield(L, 2, key);
+        std::string value;
+        if (lua_isstring(L, -1)) {
+            size_t len = 0;
+            const char *p = lua_tolstring(L, -1, &len);
+            value.assign(p, len);
+        }
+        lua_pop(L, 1);
+        return value;
+    };
+    const std::string from_raw = field("from");
+    const std::string to_raw = field("to");
+    const std::string source = field("source");
+    auto lower = [](std::string s) {
+        for (char &c : s)
+            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return s;
+    };
+    auto normalize = [&](const std::string &raw) {
+        const std::string s = lower(raw);
+        if (s == "utf8" || s == "utf-8") return std::string("utf8");
+        if (s == "sjis" || s == "shift_jis" || s == "shift-jis" ||
+            s == "cp932" || s == "ms932" || s == "windows-31j")
+            return std::string("sjis");
+        return s;
+    };
+    auto valid_utf8 = [](const std::string &s) {
+        size_t i = 0;
+        while (i < s.size()) {
+            const unsigned char c = static_cast<unsigned char>(s[i]);
+            size_t n = 0;
+            if (c < 0x80) n = 1;
+            else if ((c & 0xE0) == 0xC0) n = 2;
+            else if ((c & 0xF0) == 0xE0) n = 3;
+            else if ((c & 0xF8) == 0xF0) n = 4;
+            else return false;
+            if (i + n > s.size()) return false;
+            for (size_t k = 1; k < n; ++k)
+                if ((static_cast<unsigned char>(s[i + k]) & 0xC0) != 0x80)
+                    return false;
+            i += n;
+        }
+        return true;
+    };
+    std::string from = normalize(from_raw);
+    const std::string to = normalize(to_raw);
+    if (from.empty()) {
+        if (valid_utf8(source)) from = "utf8";
+        else {
+            std::string probe;
+            if (ShiftJisToUtf8(source, probe)) from = "sjis";
+        }
+    }
+    std::string out = source;
+    if (to.empty() || from.empty() || from == to) {
+        // Return source bytes untouched.
+    } else if (from == "utf8" && to == "sjis") {
+        std::string converted;
+        if (Utf8ToShiftJis(source, converted)) out = std::move(converted);
+    } else if (from == "sjis" && to == "utf8") {
+        std::string converted;
+        if (ShiftJisToUtf8(source, converted)) out = std::move(converted);
+    }
+    lua_pushlstring(L, out.data(), out.size());
+    return 1;
 }
 
 // e:include(path) — load + execute a Lua source from the pack chain.

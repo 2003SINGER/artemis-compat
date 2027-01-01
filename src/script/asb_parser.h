@@ -61,6 +61,11 @@ public:
     // Pop a call frame and resume the caller. Returns false when the stack is
     // empty (a plain script end).
     bool Return();
+    // Execute queued e:enqueueTag commands at a command boundary. Control
+    // flow tags use the runner (bare labels resolve in the current script);
+    // a queued call defers the remaining queue until it returns, mirroring
+    // the original interpreter's queued-call barrier.
+    bool DrainQueuedTags(LuaEngine &lua);
     bool Loaded() const { return loaded_; }
     bool Halted() const { return halted_; }
     const std::vector<std::pair<std::string, size_t>> &Labels() const {
@@ -149,8 +154,19 @@ private:
         // Frame pushed by a text .iet macro call ([終端 time=…]): the macro's
         // attribute scope is popped when this frame returns.
         bool macro_scope = false;
+        // Original dispatch source captured at the macro call site. Read
+        // tracking inside a macro must attribute its prints to the caller
+        // line, not to the macro body or the instruction after the call.
+        std::string site_script;
+        uint32_t site_pos = 0;
     };
     std::vector<Frame> callstack_;
+    struct QueuedCallBarrier {
+        size_t stack_depth = 0;
+        std::vector<LuaEngine::QueuedTag> deferred;
+    };
+    std::vector<QueuedCallBarrier> queued_call_barriers_;
+    void RestoreCompletedQueuedBarriers();
     // True while ExecuteLine runs a line: the cursor still sits on the
     // calling line (it advances after the transfer), so Call must resume
     // after it. A parked runner (Lua-originated call) already points at the
