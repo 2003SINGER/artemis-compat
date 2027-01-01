@@ -8,6 +8,7 @@
 // breaks and layer style. The `font` tag records its height on the raw
 // stage (TagFontHeightRaw) and runs the full restyle here.
 #include "script/lua_engine.h"
+#include "script/asb_parser.h"
 #include "render/compositor.h"
 #include "script/dialog_request.h"
 #include "log/logger.h"
@@ -192,10 +193,30 @@ bool LuaEngine::TagRubyEnd(const std::string &tag, TagAttrs &m) {
 }
 
 bool LuaEngine::TagPrint(const std::string &tag, TagAttrs &m) {
-    if (!compositor_ || msg_layer_.empty()) return false;
+    if (!compositor_) return false;
+    // Record dispatch-time alreadyread state BEFORE marking read, using the
+    // script's stable source identity and line (never text string or end-of-frame PC).
+    const std::string &data = m["data"];
+    if (!data.empty() && script_runner_) {
+        std::string src_script;
+        uint32_t src_pos = 0;
+        if (script_runner_->CurrentDispatchSource(src_script, src_pos)) {
+            const bool was_read = read_history_.Contains(src_script, src_pos);
+            sysvals_["status.alreadyread"] = was_read ? "1" : "0";
+            page_has_text_ = true;
+            if (already_read_enabled_) {
+                page_has_gated_read_ = true;
+                page_was_read_ = was_read;
+            }
+            if (read_history_.MarkRead(src_script, src_pos)) {
+                read_history_dirty_ = true;
+            }
+        }
+    }
+    if (msg_layer_.empty()) return false;
     auto& page = msg_text_[msg_layer_];
     auto& text = page.text;
-    text += m["data"];
+    text += data;
     if (page.ruby_active) return true;
     // A layer's explicit style wins over declared game defaults. For a new
     // layer, resolve defaults per attribute: a declared size must not borrow

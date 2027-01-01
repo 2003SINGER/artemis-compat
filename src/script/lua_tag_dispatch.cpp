@@ -82,9 +82,11 @@ LuaEngine::RawTagTable() {
 const std::unordered_map<std::string, LuaEngine::TagHandler> &
 LuaEngine::TagTable() {
     static const std::unordered_map<std::string, LuaEngine::TagHandler> k = {
-        // input / auto-mode
+        // input / auto-mode / skip
         {"automode", &LuaEngine::TagAutoMode},
-        {"exec", &LuaEngine::TagExecAutoMode},
+        {"skip", &LuaEngine::TagSkip},
+        {"alreadyread", &LuaEngine::TagAlreadyRead},
+        {"exec", &LuaEngine::TagExec},
         {"setonautomodein", &LuaEngine::TagAutoModeEvent},
         {"setonautomodeout", &LuaEngine::TagAutoModeEvent},
         {"delonautomodein", &LuaEngine::TagAutoModeEvent},
@@ -146,10 +148,11 @@ LuaEngine::TagTable() {
         // their UI, so store nothing and let the script continue instead of
         // dispatching them as unknown.
         {"scein", &LuaEngine::TagNoOp},          {"sceout", &LuaEngine::TagNoOp},
-        {"backlog", &LuaEngine::TagNoOp},         {"alreadyread", &LuaEngine::TagNoOp},
+        {"backlog", &LuaEngine::TagNoOp},
         {"writebacklog", &LuaEngine::TagNoOp},   {"rclick", &LuaEngine::TagNoOp},
         {"sysshow", &LuaEngine::TagNoOp},         {"syshide", &LuaEngine::TagNoOp},
         {"loadmask", &LuaEngine::TagNoOp},        {"alldelete", &LuaEngine::TagNoOp},
+        // Gap: autoskip_disable semantics remain unverified against official games.
         {"repeatedly", &LuaEngine::TagNoOp},      {"autoskip_disable", &LuaEngine::TagNoOp},
         {"macroadd", &LuaEngine::TagNoOp},        {"macrodel", &LuaEngine::TagNoOp},
         {"loading", &LuaEngine::TagNoOp},         {"saving", &LuaEngine::TagNoOp},

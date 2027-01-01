@@ -70,6 +70,9 @@ public:
     size_t CurrentIndex() const { return pc_; }
     size_t Size() const { return script_.lines.size(); }
     const std::string &CurrentFile() const { return current_file_; }
+    // Dispatch-time source location for alreadyread tracking. When executing
+    // inside a macro frame, folds back to the outermost non-macro caller.
+    bool CurrentDispatchSource(std::string &script, uint32_t &pos) const;
     void Advance() { if (++pc_ >= script_.lines.size()) halted_ = true; }
     // One native instruction normally; a bounded burst during debug replay.
     // Lua may jump/call/return while an instruction runs; do not retain
@@ -153,6 +156,8 @@ private:
     // after it. A parked runner (Lua-originated call) already points at the
     // next line and must resume at pc_ itself.
     bool executing_ = false;
+    std::string dispatch_script_;
+    uint32_t dispatch_line_ = 0;
     // An event handler's suspended wait is kept beside the stack, not on it:
     // a stack frame here would leak into the framework's getScriptStack()
     // pairing when the handler transfers control (menu open → call_ui),

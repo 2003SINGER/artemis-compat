@@ -14,6 +14,7 @@
 #include "pack/pack_manager.h"
 #include "input/input_state.h"
 #include "input/auto_read.h"
+#include "save/read_history.h"
 #include "script/dialog_request.h"
 #include "util/snapshot_image.h"
 #include "util/text.h"
@@ -294,9 +295,11 @@ private:
     // var / debug (lua_tags_var.cpp)
     bool TagVarRaw(lua_State *L);
     bool TagDebugRaw(lua_State *L);
-    // input / auto-mode / event registries (lua_tags_input.cpp)
+    // input / auto-mode / skip / event registries (lua_tags_input.cpp)
     bool TagAutoMode(const std::string &tag, TagAttrs &m);
-    bool TagExecAutoMode(const std::string &tag, TagAttrs &m);
+    bool TagSkip(const std::string &tag, TagAttrs &m);
+    bool TagAlreadyRead(const std::string &tag, TagAttrs &m);
+    bool TagExec(const std::string &tag, TagAttrs &m);
     bool TagAutoModeEvent(const std::string &tag, TagAttrs &m);
     bool TagKeyConfig(const std::string &tag, TagAttrs &m);
     bool TagClickWait(const std::string &tag, TagAttrs &m);
@@ -392,6 +395,9 @@ private:
     void DispatchClick(float x, float y, bool allow_fallback);
     void AdvanceByInput();
     void SetAutoMode(bool enabled);
+    void SetCommandSkip(bool enabled);
+    void SetControlSkip(bool enabled);
+    void EvaluateSkipControl();
     void FireNamedEvent(const std::string &key);
     void UpdateVideos();
     void UpdateEmotes();
@@ -473,6 +479,16 @@ private:
     bool auto_stop_click_ = true, auto_stop_stop_ = true;
     std::vector<std::string> auto_sync_se_;
     AutoReadTimer auto_timer_;
+    ReadHistory read_history_;
+    bool read_history_dirty_ = false;
+    bool already_read_enabled_ = true;
+    bool skip_allowed_ = true;
+    bool skip_unread_ = false;
+    bool command_skip_ = false;
+    bool control_skip_ = false;
+    bool page_has_text_ = false;
+    bool page_has_gated_read_ = false;
+    bool page_was_read_ = false;
     std::map<std::string, std::vector<std::pair<std::string, std::string>>> auto_events_;
     // Generic setonX/delonX registry for handler kinds without dedicated state
     // (backlog/commandskip/controlskip/dirchg/hide/windowbutton ...).

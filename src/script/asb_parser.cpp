@@ -663,10 +663,47 @@ bool AsbRunner::ExecuteLine(LuaEngine& lua) {
     return result;
 }
 
+bool AsbRunner::CurrentDispatchSource(std::string &script, uint32_t &pos) const {
+    if (executing_ && !dispatch_script_.empty() && dispatch_line_ > 0) {
+        script = dispatch_script_;
+        pos = dispatch_line_;
+        return true;
+    }
+    if (!loaded_ || current_file_.empty() || pc_ >= script_.lines.size()) return false;
+    script = current_file_;
+    const int ln = script_.lines[pc_].lineno;
+    pos = ln > 0 ? static_cast<uint32_t>(ln) : static_cast<uint32_t>(pc_ + 1);
+    return true;
+}
+
 bool AsbRunner::ExecuteOneLine(LuaEngine& lua) {
     if (!loaded_ || halted_ || pc_ >= script_.lines.size()) { halted_ = true; return false; }
     FlagGuard exec_guard(executing_);
     pc_pending_ = false;
+    // Capture dispatch-time source before any jump/call mutates cursor state.
+    const std::string prev_dispatch_script = dispatch_script_;
+    const uint32_t prev_dispatch_line = dispatch_line_;
+    if (!callstack_.empty() && callstack_.back().macro_scope) {
+        for (size_t i = callstack_.size(); i > 0; --i) {
+            const auto &f = callstack_[i - 1];
+            if (!f.macro_scope && !f.file.empty()) {
+                dispatch_script_ = f.file;
+                dispatch_line_ = static_cast<uint32_t>(f.pc + 1);
+                break;
+            }
+        }
+    } else {
+        dispatch_script_ = current_file_;
+        const int cur_ln = script_.lines[pc_].lineno;
+        dispatch_line_ = cur_ln > 0 ? static_cast<uint32_t>(cur_ln) : static_cast<uint32_t>(pc_ + 1);
+    }
+    struct DispatchRestore {
+        std::string &s;
+        uint32_t &l;
+        std::string os;
+        uint32_t ol;
+        ~DispatchRestore() { s = std::move(os); l = ol; }
+    } dispatch_restore{dispatch_script_, dispatch_line_, prev_dispatch_script, prev_dispatch_line};
     const uint64_t before = flow_revision_;
     const AsbLine line = Current(); // callbacks can replace script_ in this call
     auto attr = [&](const char* name) { return Attr(line, name); };

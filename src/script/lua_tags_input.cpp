@@ -31,10 +31,31 @@ bool LuaEngine::TagAutoMode(const std::string &tag, TagAttrs &m) {
     return true;
 }
 
-bool LuaEngine::TagExecAutoMode(const std::string &tag, TagAttrs &m) {
-    if (m["command"] != "automode") return false;
-    SetAutoMode(m.count("mode") ? m["mode"] != "0" : !auto_enabled_);
+bool LuaEngine::TagSkip(const std::string &tag, TagAttrs &m) {
+    if (m.count("allow")) {
+        skip_allowed_ = m["allow"] != "0";
+        if (!skip_allowed_) SetCommandSkip(false);
+    }
+    if (m.count("unread")) skip_unread_ = m["unread"] != "0";
     return true;
+}
+
+bool LuaEngine::TagAlreadyRead(const std::string &tag, TagAttrs &m) {
+    if (m.count("mode")) already_read_enabled_ = m["mode"] != "0";
+    return true;
+}
+
+bool LuaEngine::TagExec(const std::string &tag, TagAttrs &m) {
+    const auto &cmd = m["command"];
+    if (cmd == "automode") {
+        SetAutoMode(m.count("mode") ? m["mode"] != "0" : !auto_enabled_);
+        return true;
+    }
+    if (cmd == "skip") {
+        SetCommandSkip(m.count("mode") ? m["mode"] != "0" : !command_skip_);
+        return true;
+    }
+    return false;
 }
 
 bool LuaEngine::TagAutoModeEvent(const std::string &tag, TagAttrs &m) {

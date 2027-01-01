@@ -1576,6 +1576,19 @@ void LuaEngine::DispatchFrameInput() {
             AdvanceByInput();break;
         }
     } else if(input_.Query(13,InputState::Decide)) AdvanceByInput();
+
+    // Unified skip decision entry point for keyboard/Ctrl/controller/UI.
+    bool ctrl_down = false;
+    const auto skip_role = key_roles_.find(14);
+    if (skip_role != key_roles_.end()) {
+        for (int key : skip_role->second) {
+            if (input_.Query(key, InputState::Down)) { ctrl_down = true; break; }
+        }
+    } else if (input_.Query(17, InputState::Down)) {
+        ctrl_down = true;
+    }
+    SetControlSkip(ctrl_down);
+    EvaluateSkipControl();
 }
 
 void LuaEngine::DispatchClick(float x, float y, bool allow_fallback) {
@@ -1912,6 +1925,43 @@ void LuaEngine::SetAutoMode(bool enabled) {
     if (script_runner_) script_runner_->EndEvent(token);
 }
 
+void LuaEngine::SetCommandSkip(bool enabled) {
+    if (enabled && !skip_allowed_) return;
+    if (command_skip_ == enabled) return;
+    command_skip_ = enabled;
+    sysvals_["status.commandskip"] = enabled ? "1" : "0";
+    FireNamedEvent(enabled ? "oncommandskipin" : "oncommandskipout");
+}
+
+void LuaEngine::SetControlSkip(bool enabled) {
+    if (control_skip_ == enabled) return;
+    control_skip_ = enabled;
+    sysvals_["status.controlskip"] = enabled ? "1" : "0";
+    FireNamedEvent(enabled ? "oncontrolskipin" : "oncontrolskipout");
+}
+
+void LuaEngine::EvaluateSkipControl() {
+    if (!waiting_) return;
+    // Consume dispatch-time read state at the wait boundary.
+    const bool had_text = page_has_text_;
+    const bool had_gated = page_has_gated_read_;
+    const bool was_read = page_was_read_;
+    page_has_text_ = false;
+    page_has_gated_read_ = false;
+
+    if (had_text && command_skip_ && !control_skip_ && !skip_unread_ && had_gated && !was_read) {
+        SetCommandSkip(false);
+        return;
+    }
+    // Never auto-select choices/links during forced skip.
+    if (link_active_) return;
+    if (!wait_accept_input_ || timed_wait_ || se_wait_ || !video_wait_.empty()) return;
+    if (control_skip_ || (command_skip_ && skip_allowed_)) {
+        if (compositor_) compositor_->FinishText(NowMs());
+        SetWaiting(false);
+    }
+}
+
 void LuaEngine::FireNamedEvent(const std::string &key) {
     const auto it = named_events_.find(key);
     if (it == named_events_.end()) return;
@@ -2015,6 +2065,10 @@ bool LuaEngine::IsWaiting() {
     if (se_wait_ && (!sounds_ || !sounds_->IsPlaying(wait_se_key_))) {
         // Same ordering: announce OUT with the {sound} reason intact.
         SetWaiting(false);
+    }
+    if (waiting_ && !timed_wait_ && !se_wait_) {
+        EvaluateSkipControl();
+        if (!waiting_) return false;
     }
     if (waiting_ && !timed_wait_ && !se_wait_ && auto_enabled_) {
         bool blocked = compositor_ && compositor_->PendingTextMs(NowMs()) > 0;
