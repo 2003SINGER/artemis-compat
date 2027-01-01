@@ -120,6 +120,25 @@ The old form `artc drive <pack> ...` is unchanged.
 `wait`/`trans` timers advance like a real host; it is not used by native
 hosts.
 
+### SDL/GLES and X55 harness options
+
+When built with `-DARTC_GRAPHICS_BACKEND=GLES` and the host GLES target
+(`ARTC_SDL_WINDOW` defined by `system_gles_arm64.cmake` on X55), `artc drive`
+creates a real SDL2 Wayland/OpenGL ES window and reads real mouse and
+controller state. Relevant environment options:
+
+- `ARTC_SDL_WINDOWED=WxH` — normal window instead of fullscreen desktop.
+- `ARTC_SWAP_INTERVAL=0|1` — pass to `SDL_GL_SetSwapInterval`; default 0.
+- `ARTC_FRAME_SLEEP_MS=n` — optional extra per-frame sleep (test pacing only;
+  combined with vsync it lowers measured FPS).
+- `ARTC_SCRIPT_STEPS_PER_FRAME=n` — raise the per-frame script line budget;
+  default 4.
+- `ARTC_TEXT_YIELD=1` — yield after a text update so glyph timing starts on
+  the following frame.
+- `X55_FPS_SHM=<path>` — publish the real presented count after
+  `SDL_GL_SwapWindow` via `src/cli/x55_fps_shm.hpp`; the platform owns the HUD.
+  No HUD is created by the engine.
+
 ## Logging and provenance
 
 `OpenPortable` logs the resolved paths once:

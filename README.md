@@ -34,3 +34,5 @@ WSL Linux 上的组合提交 `87f0fa6` 通过 38/38 项 CTest。启动跳转与�
 `Game → common → platform → device` 的有序资源覆盖层、显式存档目录、Unicode/空格绝对路径和多实例隔离由引擎侧 `PortableLayout` / `EngineContext::OpenPortable` 提供；`artc drive --portable-root` 可直接用于 WSL/桌面回归。
 
 接口、日志与验证见 [docs/portable-runtime.md](docs/portable-runtime.md)；Mac 宿主接入约定见 [docs/mac-portable-integration.md](docs/mac-portable-integration.md)。`docs/art3m1s-core-diff.md` 记录与 art3m1s-core 的 12 领域能力差分（仅设计参考，MPL-2.0 代码未复制/链接）。
+
+本轮 WSL/X55 回归结果与未解决项见 [docs/verification-20270102.md](docs/verification-20270102.md)；可独立上游的提交拆分见 [docs/upstream-pr-candidates.md](docs/upstream-pr-candidates.md)。
