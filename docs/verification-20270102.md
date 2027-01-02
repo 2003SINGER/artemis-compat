@@ -146,8 +146,9 @@ Using a copy of an existing 2-file test save (`system.dat` +
 (indirect `calllua`/`call`/`jump` variables), `d9fa40e` (native history,
 full key roles, hide/avoid, transition policy, headless thumbnail
 diagnostic), `b47d75f` (legacy FX HLSL normalizer), `d397170` (pre-callback
-keymap snapshot), `554658a` (HLSL integer-literal promotion), and the docs
-commit containing this section. Reports `docs/shader-compat-analysis.md` and
+keymap snapshot), `554658a` (HLSL integer-literal promotion), `565f76d`
+(post-X55 PF8 table validation), and the docs commit containing this
+section. Reports `docs/shader-compat-analysis.md` and
 `docs/sample-matrix-firstpass.md` are from read-only sub-audits.
 
 ### Build and test results
@@ -171,6 +172,10 @@ commit containing this section. Reports `docs/shader-compat-analysis.md` and
 - **ARM64 GLES/SDL:** rebuilt `artc` at `554658a`. Final binary sha256
   `b6e9c2181ee5254bf2c2b399389319688efe1559e9a783350f3e49d98979bb7c` (the
   previous first-round binary was `df4acfa9…`).
+- **Post-X55 generic hardening:** `565f76d` rejects a PF8 record table that
+  stops before all `file_count` records (and an impossible count before
+  reserving); `pf8_regressions` covers both. This is in source HEAD and the
+  WSL suite, but was not rebuilt into the X55 binary above.
 
 ### WSL real-resource follow-up (ART-05)
 

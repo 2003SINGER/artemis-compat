@@ -74,6 +74,11 @@ single-title configuration. Proposed order follows dependencies.
     integer-literal promotion), keeps register-style support, rejects DX11
     with a clear diagnostic, and logs the shader id on failure. No compiler
     dependency added; no game shader included.
+14. **fix(pack): reject truncated PF8 record tables** — `565f76d`.
+    `src/pack/pf8_reader.cpp`, `tests/pf8_regressions.cpp`. A table that ends
+    before all declared records no longer opens as a partial index; an
+    impossible record count is rejected before reserving. Keeps the existing
+    first-record-wins lookup and stale-high-priority-volume read semantics.
 
 Do **not** upstream: X55 test root layouts, device evidence/logs, local
 launcher/entry changes, or single-title diagnostics. `art3m1s-core` is
