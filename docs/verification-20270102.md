@@ -345,3 +345,48 @@ a read-only symlink.
 5. Full GLES `compositor_regressions` still stops on the pre-existing Mesa
    `outline darkens the border` assertion; new mask/edit blocks pass before
    it. Real-Mali pixel checks of mask/edit effects were not captured.
+
+### Focused follow-up: repeated-QSAVE root cause and remaining X55 limits
+
+- **Repeated QSAVE reproduced and root-caused on WSL** using the same
+  16 ms/X55 frame schedule (24 title-framework errors, 3 checkpoints
+  committed). An overlay-instrumented copy of the title's `fsave.lua`
+  (test-only, not in the repo) logged the `get_lastlog` inputs:
+  - successful save at the choice screen: `mx=2 block=2 select=table
+    selid=nil bl2=3 text=table text0=table`;
+  - next save while the same choice UI remained: `mx=3 block=3
+    select=table selid=nil bl2=4 text=nil text0=table`.
+  The framework's `get_lastlog` adds 1 to `log.stack[#].block` whenever
+  `scr.select` is truthy and then calls `pairs(getText(bl))`. Saving once
+  during the open choice UI advances the framework's `log.stack`/block while
+  `scr.select` stays set; the next save therefore indexes one block past the
+  current text and `getText` returns nil. The current block itself is still
+  valid (`text0=table`), and a single choice-screen save works (as does the
+  first normal-text save), so this is a title-script/save-flow edge rather
+  than engine checkpoint-state corruption. `SaveSnapshot` rejects the failed
+  `onSave` callback without writing a checkpoint. No title-specific guard was
+  added; automated runs should avoid a second QSAVE while the same choice UI
+  is open.
+- **BOWG `.iet` mapping research:** real read-only samples confirm the native
+  node stream differs from compat by dropped closing `[/if]` nodes, and for
+  more complex scripts also by synthetic gotos (`[elseif]`) and indented
+  comment-derived text lines. Aikagi3-shaped scripts are exactly mappable
+  (native nodes 0–18 → compat 0–18, node 19 is a dropped closing-if, nodes
+  20–33 → compat 19–32); Gokuaku requires dropping three closing-if nodes,
+  two synthetic gotos and four indented-comment TEXT lines before the
+  remaining tokens match 30-to-30. A safe implementation needs a
+  token-identity gate and skip-on-mismatch; text `.iet` import remains
+  skipped in the committed resolver.
+- **X55 BGM limitation:** the ARM64 X55 test binary is built with the silent
+  host audio backend (`audio(host)` log lines; `Audio::IsPlaying` returns
+  false). `AudioChannels::SnapshotChannel` therefore cannot capture a BGM
+  record on this build even when a BGM tag was issued. BGM save/restore is
+  verified with the recording-stub tests; real BGM continuity needs an
+  Android/Apple/OHOS backend run. The successful X55 QSAVE also happened
+  after BGM had stopped.
+- **X55 extra/`lyedit` probe:** a title-extra tap run reached the title
+  extra-button layer but the extra entry remained locked (`bt_extra` click
+  did not enter the extra scene) on the test save state, so the
+  ART-05 `extra/etc.lua` `lyedit mode="gray"` path was not revalidated on
+  real Mali. GLES synthetic mask/edit tests and headless pixel tests cover
+  the new semantics; real-device visual validation remains open.
