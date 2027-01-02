@@ -166,6 +166,35 @@ int main() {
         Check(script.DoString("e:tag{'fontinit'}; e:tag{'rp'}; e:tag{'print',data='A'}",
                               "reset without another font tag"), "reset current overrides before printing");
         Size(c,"body",18,"fontinit resets only current overrides and print still resolves defaults");
+        // Message-layer metrics come from the real GL text layout, and the
+        // var system queries expose them to Lua. Known-size multiline layout
+        // first pins the accessor semantics (incl. outline padding).
+        Check(c.SetText("2","AA\nAA",10,0xffffff,30,
+                        {{"align","center"},{"outline","1"},{"outlinecolor","0x000000"}}),
+              "rasterize known-size multiline metrics fixture");
+        artc::TextMetrics known;
+        Check(c.TextMetricsForLayer("2",&known) && known.valid,
+              "laid-out text exposes real metrics");
+        Check(known.width==32 && known.height==26 && known.line_width==20,
+              "metrics report overall width/height and last line width with outline padding");
+        artc::TextMetrics body_metrics;
+        Check(c.TextMetricsForLayer("body",&body_metrics) && body_metrics.valid,
+              "the active message layer exposes real metrics");
+        Check(body_metrics.height==18 && body_metrics.width>0 &&
+                  body_metrics.line_width>0,
+              "single-line body metrics use the rasterized font size");
+        const std::string metric_lua =
+            "e:tag{'var', system='get_message_layer_width', name='t.mw'}\n"
+            "e:tag{'var', system='get_message_layer_height', name='t.mh'}\n"
+            "e:tag{'var', system='get_message_layer_line_width', name='t.mlw'}\n"
+            "assert(tonumber(e:var('t.mw'))==" +
+            std::to_string(std::lround(body_metrics.width)) + ")\n"
+            "assert(tonumber(e:var('t.mh'))==" +
+            std::to_string(std::lround(body_metrics.height)) + ")\n"
+            "assert(tonumber(e:var('t.mlw'))==" +
+            std::to_string(std::lround(body_metrics.line_width)) + ")\n";
+        Check(script.DoString(metric_lua, "message layer metric queries"),
+              "get_message_layer_width/height/line_width return the real layout metrics");
         c.Shutdown();
     }
     {

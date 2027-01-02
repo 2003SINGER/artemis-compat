@@ -186,6 +186,14 @@ target_compile_definitions(glyph_atlas_regressions PRIVATE
 target_link_libraries(glyph_atlas_regressions PRIVATE artemis_core)
 add_test(NAME glyph_atlas_regressions COMMAND glyph_atlas_regressions)
 
+add_executable(font_layout_regressions font_layout_regressions.cpp)
+target_include_directories(font_layout_regressions PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/render)
+target_compile_definitions(font_layout_regressions PRIVATE
+    ARTC_TEST_DATA="${ARTC_TEST_DATA_DIR}")
+target_link_libraries(font_layout_regressions PRIVATE artemis_core)
+add_test(NAME font_layout_regressions COMMAND font_layout_regressions)
+
 # Video decoding only when the core was built with FFmpeg and the tool is
 # available to synthesize a fixture.
 get_target_property(ARTC_DEFINES artemis_deps INTERFACE_COMPILE_DEFINITIONS)

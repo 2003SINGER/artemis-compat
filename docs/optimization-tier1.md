@@ -162,6 +162,17 @@ private:
 - 图集碎片 / 页泄漏 → 水位整页回收，避免 per-glyph 指针管理。
 - 回退：保留的旧路径开关一关即回。
 
+### 后续（2027-01-02）：coverage 解耦已落地
+
+一期颜色进 key 已改为颜色无关的 coverage 缓存：cell 身份为
+(face, glyph index, scale, outline)，页内 R/G/A 保存 fill/outline/total
+覆盖，B 恒 0；fill/outline 颜色由 glyph 顶点携带并在 coverage shader 中重建。
+同一字形不同配色命中同一 cell。另完成 per-face 字体缓存（`-medium`/`_medium`
+→ `regular` → `bold` 回退）、`LoadFont` 切换不清图集、以及
+`e:restoreFontCache`/`InvalidateFontCache` 失效路径。回归见
+`glyph_atlas_regressions`、`font_layout_regressions`、`font_style_regressions`
+与 `compositor_regressions`。
+
 ---
 
 ## T1-3 解开 script↔render 循环依赖 + 头文件瘦身

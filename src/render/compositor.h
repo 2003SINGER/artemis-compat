@@ -30,6 +30,11 @@ struct TextGlyph {
     float x = 0, y = 0, w = 0, h = 0;
     float u0 = 0, v0 = 0, u1 = 0, v1 = 0;
     uint32_t tex = 0;   // glyph-atlas page texture (persistent cache)
+    // Straight-alpha 0xRRGGBB colors applied by the coverage shader from the
+    // color-free atlas cell (R = fill coverage, G = outline coverage). Ruby
+    // glyphs carry the same style colors as their base text.
+    uint32_t fill_color = 0xffffff;
+    uint32_t outline_color = 0;
     double start_ms = 0;
     size_t order = 0;
 };
@@ -73,6 +78,14 @@ struct Layer {
     // End-of-text pen in texture space (where the next character would go),
     // recorded by SetText. [glyph homing=1] parks the click-wait glyph here.
     float text_pen_x = 0, text_pen_y = 0;
+    // Width of the last laid-out line including the glyph effect padding
+    // (outline*2); 0 for a layer without a real text layout. Reported by
+    // TextMetricsForLayer as the "last line width" query.
+    float text_line_width = 0;
+    // True only after SetText produced a real glyph layout (GL renderer).
+    // The headless host mock keeps this false so TextMetricsForLayer stays
+    // invalid and callers keep the font-tag height fallback.
+    bool text_laid_out = false;
     // Optional warped triangle list (interleaved x,y,u,v in layer-local
     // pixels); when non-empty the layer is drawn as triangles instead of a quad
     // (E-mote per-icon mesh warp).
@@ -115,6 +128,40 @@ bool ApplyLayerEdit(std::vector<uint8_t>& pixels, int width, int height,
                     const std::string& mode, const std::string& color,
                     const std::vector<uint8_t>& overlay, int overlay_width,
                     int overlay_height, int left, int top);
+
+// ---- font face resolution (pure helpers; also regression-tested headless) ----
+// Requested faces ending in `-medium` / `_medium` (case-insensitive, before
+// the extension) fall back to `regular` then `bold` in the same family. The
+// returned paths keep the requested directory, family casing, separator and
+// extension; the requested face itself is not included. Non-medium faces,
+// and names without the separator form, yield an empty list.
+//   "font/sourcehansans-medium.otf" -> {"font/sourcehansans-regular.otf",
+//                                      "font/sourcehansans-bold.otf"}
+//   "dir/Foo_Medium.otf"            -> {"dir/Foo_regular.otf",
+//                                      "dir/Foo_bold.otf"}
+std::vector<std::string> FontFallbackCandidates(const std::string& file);
+// The requested face followed by FontFallbackCandidates(file): the order
+// Compositor::LoadFont probes in the pack chain. The existing requested face
+// always wins, so no fallback happens while the primary file is present.
+std::vector<std::string> FontLoadCandidates(const std::string& file);
+// First path among FontLoadCandidates(file) for which `exists` is true, or ""
+// when none exists. `exists` is typically a pack probe; the helper itself
+// touches no pack and is safe to call headless.
+std::string ResolveFontFacePath(const std::string& file,
+                                const std::function<bool(const std::string&)>& exists);
+
+// Actual metrics of the active message-layer text as laid out by SetText.
+// width/height are the layer's text rectangle (tex_w/tex_h, including the
+// outline*2 border); line_width is the last laid-out line including the same
+// outline*2 padding, so a single unaligned unwrapped line has
+// line_width == width. valid is false when the layer has no laid-out text
+// (callers fall back to the font-tag height approximation).
+struct TextMetrics {
+    float width = 0;
+    float height = 0;
+    float line_width = 0;
+    bool valid = false;
+};
 
 class Compositor {
 public:
@@ -188,6 +235,13 @@ public:
     // Load a TTF/OTF from the pack chain (font/xxx.ttf in game data).
     bool LoadFont(const std::string &file);
     bool FontReady() const { return font_ready_; }
+    // Drop every cached font face and the glyph atlas/pages (including GL
+    // page textures), e.g. for e:restoreFontCache. Text layers whose glyphs
+    // referenced the atlas are cleared (the next LoadFont + SetText rebuilds
+    // them), matching the atlas-eviction path. Safe before Init or without a
+    // GL context/headless build; idempotent. Face ids keep increasing, so a
+    // rebuilt face can never alias cells/pages from before the invalidation.
+    void InvalidateFontCache();
     // Rasterize a UTF-8 string into a single RGBA texture and put it on a
     // layer (message-layer style). color = 0xRRGGBB. Returns false when no
     // font is loaded. An empty string clears the existing text texture.
@@ -195,6 +249,10 @@ public:
                  uint32_t color, float wrapWidth = 0,
                  const std::map<std::string, std::string>& style = {},
                  const std::vector<TextRuby>& ruby = {});
+    // Real layout metrics for a text layer (e.g. the active message layer).
+    // Fills *out and returns true only when `id` names a layer with laid-out
+    // text; otherwise *out is reset to all-zero/invalid and false is returned.
+    bool TextMetricsForLayer(const std::string& id, TextMetrics* out) const;
     void SetTextTween(const std::string& id, const std::map<std::string, std::string>& attrs);
     void SetMessageLayered(const std::string& id, bool layered);
     // [glyph homing=1] — move the glyph layer so its origin sits at the
@@ -430,7 +488,12 @@ private:
     struct GlProgram {
         uint32_t program = 0;
         int a_pos = -1, a_uv = -1, a_opacity = -1;
+        // Per-glyph coverage colors (straight RGB): fill and outline.
+        int a_fill = -1, a_outline = -1;
         int u_screen = -1, u_tex = -1, u_alpha = -1, u_top_down = -1;
+        // 1 for glyph-atlas batches (R=fill, G=outline, A=coverage), 0 for
+        // ordinary image/mesh/scene quads (plain straight RGBA texture).
+        int u_use_coverage = -1;
     };
     struct TransProgram {
         uint32_t program = 0;
@@ -532,11 +595,29 @@ private:
     std::function<void()> present_cb_;
     std::set<std::string> dumped_;   // one-shot rect dump
 
-    // font state (stbtt_fontinfo is heap-pimpl'd to keep this header lean)
-    std::vector<uint8_t> font_data_;
-    std::string font_path_;
+    // Font face cache, keyed by the actual resolved pack path (the candidate
+    // LoadFont settled on). Each face owns its bytes and heap stbtt_fontinfo
+    // so the atlas can keep cells for every face; switching back to a cached
+    // face only changes the active id, never the glyph atlas. stbtt_fontinfo
+    // is pimpl'd to keep this header lean.
+    struct FontFace {
+        std::vector<uint8_t> data;
+        void *info = nullptr;   // heap stbtt_fontinfo
+        int id = 0;             // atlas face dimension
+    };
+    std::map<std::string, FontFace> font_faces_;
+    // Requested face path -> actual resolved pack path. Caches a fallback
+    // decision so repeated [font] requests for a missing -medium face do not
+    // re-probe the pack chain or re-log the fallback on every message.
+    std::map<std::string, std::string> font_resolved_;
+    int font_face_id_ = 0;      // atlas face id of the active face (0 = none)
+    int font_face_id_sequence_ = 0;  // monotonic id source for new faces
+    std::string font_path_;     // actual resolved path of the active face
     void *font_info_ = nullptr;
     bool font_ready_ = false;
+    // Free every cached face and clear the active font. GL loss (ReleaseGl)
+    // only drops the atlas/pages; face bytes survive for re-selection.
+    void ClearFontFaces();
 
     // persistent glyph cache (see glyph_atlas.h): rasterized cells survive
     // SetText calls; the compositor owns page textures + upload generations.

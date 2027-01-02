@@ -174,12 +174,35 @@ bool LuaEngine::TagVarRaw(lua_State *L) {
                 }
             }
             SetPseudoArray(name, tags);
-        } else if (std::string(sys) == "get_message_layer_height") {
-            // Framework query (msg/ui.lua uihelp_over): the message
-            // layer's content height after font layout — used to center
-            // UI help text vertically. We approximate with the height of
-            // the most recent `font` tag.
-            vars_[name] = std::to_string(msg_layer_height_);
+        } else if (S == "get_message_layer_width" ||
+                   S == "get_message_layer_height" ||
+                   S == "get_message_layer_line_width") {
+            // Core's message-layer metrics: overall width / height / last line
+            // width of the current message layer's real text layout. The GL
+            // compositor owns the layout; headless hosts have no rasterizer
+            // and report invalid, so the height keeps the legacy font-tag
+            // approximation while width/line width stay unset (0).
+            TextMetrics metrics;
+            const bool measured =
+                compositor_ && !msg_layer_.empty() &&
+                compositor_->TextMetricsForLayer(msg_layer_, &metrics) &&
+                metrics.valid;
+            if (S == "get_message_layer_width") {
+                vars_[name] = measured
+                                  ? std::to_string(static_cast<int>(
+                                        std::lround(metrics.width)))
+                                  : "0";
+            } else if (S == "get_message_layer_height") {
+                vars_[name] = measured
+                                  ? std::to_string(static_cast<int>(
+                                        std::lround(metrics.height)))
+                                  : std::to_string(msg_layer_height_);
+            } else {
+                vars_[name] = measured
+                                  ? std::to_string(static_cast<int>(
+                                        std::lround(metrics.line_width)))
+                                  : "0";
+            }
         } else if (std::string(sys) == "get_layer_info") {
             // slider_dragX reads the pinned layer's stored left to derive
             // the drag percentage — return the raw stored offsets.
