@@ -3341,18 +3341,13 @@ bool LuaEngine::DispatchTag(const std::string &tag,
     for (const auto &kv : attrs) {
         lua_pushlstring(L_, kv.first.c_str(), kv.first.size());
         lua_pushlstring(L_, kv.second.c_str(), kv.second.size());
-    lua_settable(L_, -3);
+        lua_settable(L_, -3);
     }
-    // l_tag consumes this marker; clear it afterwards too so a malformed
-    // bridge call that never reaches l_tag cannot suppress the next Lua tag.
-    dispatch_tag_pending_ = true;
     if (PCallTraceback(L_, 2, 0) != 0) {
-        dispatch_tag_pending_ = false;
         Log(kLogError, "tag dispatch " + tag + ": " + lua_tostring(L_, -1));
         lua_pop(L_, 1);
         return false;
     }
-    dispatch_tag_pending_ = false;
     lua_pop(L_, 1);                    // pop the e table
     return true;
 }

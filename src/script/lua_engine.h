@@ -670,10 +670,6 @@ private:
     int mouse_hidden_ = 0;                        // [mouse hide=] state
     int mouse_autohide_ms_ = 0;                    // [mouse autohide=] state
     bool mouse_hide_logged_ = false;
-    // Set by DispatchTag while the runner feeds a tag into l_tag, consumed by
-    // the next l_tag call so a malformed bridge call cannot suppress the next
-    // Lua tag's audit. Unknown tags from either origin share unknown_tags_.
-    bool dispatch_tag_pending_ = false;
     std::map<std::string, std::unique_ptr<VideoPlayer>> videos_;
     // E-mote layers by id (e:createEmoteLayer); ticked every frame, never
     // auto-expired (the model's base motion keeps them animating).

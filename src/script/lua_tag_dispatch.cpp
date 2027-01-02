@@ -252,10 +252,6 @@ void LuaEngine::ReportUnknownTag(const std::string &tag) {
 int LuaEngine::l_tag(lua_State *L) {
     LuaEngine *self = Self(L);
     if (!self || !lua_istable(L, 2)) return 0;
-    // Runner-dispatched tags carry a marker so malformed bridge calls cannot
-    // suppress the next Lua tag's audit; both origins share the same
-    // one-WARN-per-name unknown-tag report.
-    self->dispatch_tag_pending_ = false;
 
     // element 1 of the array part is the tag name
     lua_rawgeti(L, 2, 1);
