@@ -149,13 +149,32 @@ controller state. Relevant environment options:
 PC layer effects in legacy D3D9 FX form (`texture` globals, `sampler_state`,
 `void ps(..., out float4 result : COLOR0)`, `technique`) are normalized to
 self-contained ESSL 1.00 before compilation; register-style
-`sampler2D ... : register(sN)` sources remain supported. Unsupported DX11
-HLSL (`Texture2D`/`SamplerState`/`cbuffer`) is rejected with a specific
-`layer shader translate [id] failed: ...` diagnostic and the built-in shader
-remains as the fallback; compile/link errors also include the shader id.
-`[trans]` honors `type` (0 cut, 1 fade, 2 rule) and `input` (0 never, 1
-default click/skip, 2 only while skipping). See
+`sampler2D ... : register(sN)` sources remain supported. The common D3D11
+shape (`cbuffer`, `Texture2D`/`SamplerState`, `texture.Sample(sampler, uv)`,
+struct `TEXCOORD` inputs, return-style `SV_TARGET` entry) is also normalized;
+unsupported reflection/storage forms and malformed shaders are rejected with
+a specific `layer shader translate [id] failed: ...` diagnostic and the
+built-in shader remains the fallback; compile/link errors also include the
+shader id. `[trans]` honors `type` (0 cut, 1 fade, 2 rule) and `input`
+(0 never, 1 default click/skip, 2 only while skipping). See
 `docs/shader-compat-analysis.md` for the failure map and test coverage.
+
+### Checkpoint, history and layer-image extensions
+
+- ARCV checkpoints are written at version **4**: version 3 added native
+  backlog history/config; version 4 adds an optional logical BGM record
+  (resolved file, loop, target gain/pan) restored before `onLoad`. Versions 2
+  and 3 still decode with empty default backlog/audio records. SE, voice,
+  finish handlers and playback position are script/backend-owned; see
+  `docs/audio-state-analysis.md`.
+- BOWG `saveg.dat` read-node sets are imported only for compiled `.asb`
+  scripts (native 0-based node index → compiled source line) when no
+  `aread_compat.dat` exists; text `.iet` sets are skipped. `saveg.dat` is
+  never rewritten; imported history is persisted in `aread_compat.dat`.
+- `[lyc mask=]` composes a same-size grayscale mask's red channel into image
+  alpha; `[lyedit mode=negative|gray|sepia|add|multiply|blend]` applies
+  stackable CPU pixel edits. Both replay through ARCV. Headless hosts record
+  the state but cannot composite pixels; real GLES hosts do.
 
 ## Logging and provenance
 

@@ -79,6 +79,36 @@ single-title configuration. Proposed order follows dependencies.
     before all declared records no longer opens as a partial index; an
     impossible record count is rejected before reserving. Keeps the existing
     first-record-wins lookup and stale-high-priority-volume read semantics.
+15. **feat(script): persist native backlog history** — `2e8393f` (backlog part).
+    `src/save/checkpoint.*`, `src/script/lua_engine.*`,
+    `tests/checkpoint_regressions.cpp`, `tests/runtime_regressions.cpp`.
+    ARCV v3 backlog section plus v2 decode compatibility and ordering tests.
+    For upstream, split from the auto/voice part of `2e8393f`.
+16. **fix(script): auto physical-click and voice-channel parity** —
+    `2e8393f` (auto/voice part). `src/script/lua_engine.*`,
+    `src/script/lua_tags_audio.cpp`, `src/script/lua_tag_dispatch.cpp`.
+    Dummy Decide no longer cancels auto; empty `syncse` waits on tracked
+    voice channels; `voice`/`vstop`/`vfade`/`vpan` and fade-in/out aliases.
+17. **feat(script): import native BOWG read nodes** — `b81deb3`.
+    `src/save/read_history.*`, `src/script/lua_engine.cpp` (LoadSystemData),
+    `tests/alreadyread_regressions.cpp`, `tests/runtime_regressions.cpp`.
+    Conservative compiled-`.asb` resolver; text `.iet` sets skipped until a
+    native-node-compatible parser maps structural nodes.
+18. **feat(render): D3D11 HLSL normalized for ESSL** — `0b3d479`.
+    `src/render/hlsl_glsl.*`, `tests/hlsl_glsl_regressions.cpp`. Common
+    struct/`TEXCOORD` entries, `cbuffer`, `Texture2D`/`SamplerState`/
+    `Sample`, helpers, integer-literal promotion; unsupported reflection and
+    storage shapes rejected with diagnostics.
+19. **feat(render): lyc mask and lyedit pixel operations** — `0e6a232`.
+    `src/render/compositor.*`, `src/script/lua_tags_layer.cpp`,
+    `tests/layer_image_ops_regressions.cpp`,
+    `tests/compositor_regressions.cpp`. Includes ARCV replay and GL-free
+    headless pixel tests.
+20. **feat(audio): persist logical BGM continuity** — `d09788e`.
+    `src/audio/audio_channels.*`, `src/save/checkpoint.*`,
+    `src/script/lua_engine.*`, `tests/checkpoint_regressions.cpp`,
+    `tests/runtime_regressions.cpp`. ARCV v4 optional BGM record restored
+    before `onLoad`; SE/voice remain script/backend-owned.
 
 Do **not** upstream: X55 test root layouts, device evidence/logs, local
 launcher/entry changes, or single-title diagnostics. `art3m1s-core` is

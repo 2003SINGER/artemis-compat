@@ -251,3 +251,97 @@ image/xga/bg/white|black` warnings appear as in the first-round log.
 5. **X55 runs covered ART-05 save/load/thumbnail and ART-01 shader
    loading**; skip/auto/backlog/return-title were verified in WSL and remain
    to be repeated on X55 after the automated path loops past the name dialog.
+
+---
+
+## Continuation: absorbing further core strengths (2027-01-02, later)
+
+**Additional code commits:** `2e8393f` (ARCV v3 native backlog persistence,
+auto physical-click semantics, voice-channel gating and voice tags),
+`b81deb3` (native BOWG read-node import), `0b3d479` (DX11 HLSL normalization),
+`0e6a232` (`lyc mask=` and `lyedit` pixel operations), `d09788e` (ARCV v4
+logical BGM continuity). The new analysis is
+`docs/audio-state-analysis.md`.
+
+### Build and test
+
+- Headless WSL suite: **41/41 ctest** pass. The added
+  `layer_image_ops_regressions` covers mask alpha composition and all six
+  `lyedit` modes with synthetic buffers; checkpoint/runtime/alreadyread
+  suites cover ARCV v2/v3/v4 compatibility, backlog, BOWG import, BGM
+  ordering and voice gating.
+- Real-GLES build: `layer_image_ops_regressions` is headless; the synthetic
+  mask/edit/ARCV block in `compositor_regressions` completed on Mesa before
+  the pre-existing `outline darkens the border` assertion (the suite targets
+  ANGLE/CGL). Diagnostics for missing/mismatched masks were observed as
+  expected.
+- DX11 HLSL corpus (out-of-tree, technical files only): 31/31 classify as
+  DX11; **30/31 translate and validate as ESSL 1.00** with
+  `glslangValidator -S frag`; the one rejection is a genuinely unbalanced
+  `cbuffer` block. Legacy FX and register-style tests remain green.
+
+### Implemented semantics
+
+- **Native backlog persistence:** ARCV version 3 adds completed backlog pages
+  (tags + page font) and `writebacklog`/`backlog` configuration; version 2
+  still decodes with an empty default backlog. The open page is rebuilt by
+  `onLoad` and deliberately not serialized.
+- **BOWG read-node import:** native read sets are 0-based node indices.
+  `ReadHistory::ImportNative` maps each node through a compiled `.asb` line
+  table (`AsbLine::lineno`), skips labels/unresolved nodes, deduplicates, and
+  never clears existing history. `LoadSystemData` imports only after graph
+  validation and only when no `aread_compat.dat` exists; imported lines are
+  persisted on the next system save and `saveg.dat` is untouched. Text
+  `.iet` sets are conservatively skipped because their native node stream
+  includes structural closing nodes not present in compat's parsed identity.
+- **Auto/voice:** only a physical pointer click cancels auto mode; a
+  script-injected/dummy `Decide` advances without stopping it. Empty
+  `[automode syncse=]` now blocks on tracked voice channels (not SE/BGM).
+  `voice` (auto id `voice:N`), `/voice`, `vstop`, `vfade`, `vpan`,
+  `sfadein/out`, and `sefadein/out` are routed through the audio handler.
+- **DX11 HLSL:** struct-based and direct `TEXCOORD` entries, multiple
+  `cbuffer` blocks flattened to uniforms, `Texture2D`/`SamplerState`,
+  `texture.Sample(sampler, uv)` → `texture2D`, helper functions and
+  return-style entries are normalized; unsupported reflection/storage
+  methods fail before GL with a reason. Legacy/register paths are unchanged.
+- **Layer image semantics:** `[lyc mask=]` multiplies base alpha by the
+  mask's red channel; `[lyedit mode=]` supports `negative`, `gray`, `sepia`,
+  `add`, `multiply`, and `blend` with stacking and ARCV replay
+  (`mask` clear/reapply, overlay dimensions, precedence over mask). The
+  headless stub records metadata but cannot composite pixels; missing or
+  size-mismatched masks log a warning and use the base image.
+- **BGM continuity:** ARCV version 4 adds an optional BGM record (resolved
+  file, loop, target gain/pan) captured only for the current audible track.
+  Load restores it before `onLoad`, so framework stop/fade/replacement logic
+  wins. SE, voice, one-shot sounds, finish handlers, playback position and
+  backend state are intentionally not persisted (framework replay owns
+  them). Version 2/3 checkpoints still decode with an empty audio record.
+
+### X55 v3 real-device revalidation
+
+Independent root: `/storage/x55-port-tests/artemis-portable-20270102-v3`;
+ARM64 binary SHA-256 `3b6dd9e9f2e3bcfb1d1e99835d8b9dcd05b32d9cb059087336f01fd107366a1f`
+built at `d09788e`. A clean `ART-05/Save` was used; the original pack remains
+a read-only symlink.
+
+| Probe | Result |
+| --- | --- |
+| ART-05 QSAVE stress (6200 frames, 176 s, window found, peak RSS 157,232 KB) | 30 thumbnail writes; first checkpoint committed and its header is `ARCV` version **4**; the same 29 repeated-QSAVE framework `backlog.lua:660` errors as v2 remain under the stress schedule. BGM had already stopped before the successful QSAVE, so the saved audio record is absent (BGM restore is covered by synthetic ordering tests, not by this X55 save). |
+| ART-05 QLOAD (5200 frames, 152 s, window found, peak RSS 158,896 KB) | **0 ERROR**, 13 pre-existing background warnings, thumbnail loaded; `bt_yes` confirmed; `load: v2 checkpoint restored via onLoad: save1213.dat layers=147`; 63 body prints and 84 choice prints after resume. No audio-restore line appears because the checkpoint had no BGM record. |
+| ART-01 auth/shader probe (600 frames, 2 s) | **0 layer-shader errors, 0 total ERROR** with the DX11-capable translator; authentication `exit` remains. |
+| Post-run state | ES active, only `emulationstation` PID 2264, GPU governor `simple_ondemand`, `/dev/shm` empty, `RESTORED_ES=active`. |
+
+### Open items after the continuation
+
+1. The ART-01 authentication gate is unchanged; no auth bypass was attempted.
+2. Repeated QSAVE at non-text states can still hit the title framework's
+   `get_lastlog` nil; first normal-text QSAVE and subsequent QLOAD are clean.
+3. BOWG import covers compiled `.asb` only. Text `.iet` read-node mapping
+   needs a native-node-compatible parser (including closing/structural
+   nodes); until then those sets are skipped.
+4. BGM-on-X55 was not captured because BGM was stopped before the successful
+   save; synthetic tests verify capture/restore and `onLoad` ordering.
+   SE/voice persistence remains deliberately deferred.
+5. Full GLES `compositor_regressions` still stops on the pre-existing Mesa
+   `outline darkens the border` assertion; new mask/edit blocks pass before
+   it. Real-Mali pixel checks of mask/edit effects were not captured.
