@@ -39,11 +39,61 @@ struct CheckpointFlow {
 using CheckpointScopes =
     std::vector<std::vector<std::pair<std::string, std::pair<bool, std::string>>>>;
 
+struct CheckpointBacklogPage {
+    std::vector<std::string> tags;
+    std::string font;   // page-start font token when includefont is on
+};
+
+inline bool operator==(const CheckpointBacklogPage& a, const CheckpointBacklogPage& b) {
+    return a.tags == b.tags && a.font == b.font;
+}
+
+// Native backlog history and its [writebacklog]/[backlog] configuration.
+// The currently open page is transient and is rebuilt by the game's onLoad;
+// only completed history pages are serialized here.
+struct CheckpointBacklog {
+    std::vector<CheckpointBacklogPage> pages;
+    bool write_backlog = false;
+    bool backlog_allowed = true;
+    bool backlog_include_font = true;
+};
+
+inline bool operator==(const CheckpointBacklog& a, const CheckpointBacklog& b) {
+    return a.pages == b.pages && a.write_backlog == b.write_backlog &&
+           a.backlog_allowed == b.backlog_allowed &&
+           a.backlog_include_font == b.backlog_include_font;
+}
+
+// Logical BGM continuity across a load. SE/voice/finish handlers and playback
+// position remain script/backend owned (see docs/audio-state-analysis.md).
+struct CheckpointBgm {
+    std::string file;
+    bool loop = true;
+    int gain = 1000;
+    int pan = 0;
+};
+
+inline bool operator==(const CheckpointBgm& a, const CheckpointBgm& b) {
+    return a.file == b.file && a.loop == b.loop && a.gain == b.gain &&
+           a.pan == b.pan;
+}
+
+struct CheckpointAudio {
+    bool has_bgm = false;
+    CheckpointBgm bgm;
+};
+
+inline bool operator==(const CheckpointAudio& a, const CheckpointAudio& b) {
+    return a.has_bgm == b.has_bgm && (!a.has_bgm || a.bgm == b.bgm);
+}
+
 struct CheckpointV2 {
     VariableBank variables;
     CheckpointFlow flow;
     CheckpointScopes scopes;
     std::vector<SavedCommand> scene;
+    CheckpointBacklog backlog;
+    CheckpointAudio audio;
 };
 
 inline bool operator==(const CheckpointWait& a, const CheckpointWait& b) {

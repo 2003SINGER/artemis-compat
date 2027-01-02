@@ -5,6 +5,7 @@
 #include "script/asb_parser.h"
 #include "script/expression.h"
 #include "save/native_save.h"
+#include "save/read_history.h"
 #include "util/save_storage.h"
 #include "emote_scene_fixture.h"
 #include <zlib.h>
@@ -30,11 +31,11 @@ static void Check(bool ok, const char* why) {
 
 class Output : public artc::Audio {
 public:
-    struct Voice { std::string file; int gain, pan = 0; bool playing = true; };
+    struct Voice { std::string file; int gain, pan = 0; bool playing = true; bool loop = false; };
     std::map<std::string, Voice> voices;
-    bool Play(const std::string& k, const std::string& f, bool, int g) override {
+    bool Play(const std::string& k, const std::string& f, bool loop, int g) override {
         if (f == "missing") return false;
-        voices[k] = {f, g}; return true;
+        voices[k] = {f, g}; voices[k].loop = loop; return true;
     }
     void Stop(const std::string& k) override { voices.erase(k); }
     bool IsPlaying(const std::string& k) const override {
@@ -626,6 +627,87 @@ int main(int argc, char** argv) {
         "auto stop callback fires exactly once");
     auto_script.ClickAt(10,10); auto_script.RunEnterFrame();
     Check(!auto_script.IsWaiting(), "next click advances after cancelling auto");
+    Check(auto_script.DoString(R"(
+        auto_out=0
+        e:tag{'automode', allow=1}; e:tag{'exec', command='automode', mode=1}
+        e:tag{'skip', allow=1}; e:tag{'exec', command='skip', mode=1}
+        assert(e:var('s.status.automode') == '1' and
+               e:var('s.status.commandskip') == '1')
+        e:tag{'autoskip_disable'}
+        assert(e:var('s.status.automode') == '0' and
+               e:var('s.status.commandskip') == '0')
+        assert(auto_out == 1)
+        -- Permission bits remain intact for a later framework re-enable.
+        e:tag{'exec', command='automode', mode=1}
+        e:tag{'exec', command='skip', mode=1}
+        assert(e:var('s.status.automode') == '1' and
+               e:var('s.status.commandskip') == '1')
+        e:tag{'exec', command='automode', mode=0}
+        e:tag{'exec', command='skip', mode=0}
+    )", "autoskip disable"), "autoskip_disable cancels active auto and command skip");
+    // A script-injected/dummy Decide advances the wait but must not cancel
+    // auto mode; only a physical pointer click stops it (core stopbyclick).
+    Check(auto_script.DoString(R"(
+        auto_out=0
+        e:tag{'automode', allow=1}; e:tag{'exec', command='automode', mode=1}
+        e:tag{'keyconfig', role=0, keys='124'}
+        assert(e:var('s.status.automode') == '1')
+    )", "virtual auto setup"), "prepare virtual Decide while auto is active");
+    auto_script.SetWaiting(true);
+    Check(auto_script.DoString("e:overrideKey{key=124,status=32}", "virtual auto decide"),
+          "inject a dummy Decide key");
+    auto_script.RunEnterFrame();
+    Check(auto_script.DoString("assert(e:var('s.status.automode')=='1' and auto_out==0)",
+                              "virtual decide keeps auto"),
+          "dummy Decide advances without cancelling auto mode");
+    Check(!auto_script.IsWaiting(), "dummy Decide released the click wait");
+    auto_script.EndFrame();
+    Check(auto_script.DoString(
+        "e:tag{'keyconfig', role=0, keys=''}; e:tag{'exec', command='automode', mode=0}",
+        "virtual auto cleanup"), "clean up virtual auto test");
+    // Empty [automode syncse=] falls back to "any voice channel playing"
+    // (not SE/BGM): a tracked voplay blocks auto, an ordinary seplay does not.
+    {
+        Output voice_output;
+        artc::AudioChannels voice_sounds(voice_output);
+        artc::LuaEngine auto_voice;
+        Check(auto_voice.Init(&packs, ini, "android", 1280, 720, nullptr, nullptr,
+                             &voice_sounds), "auto voice engine init");
+        Check(auto_voice.DoString(R"(
+            e:tag{'automode', allow=1}
+            e:tag{'exec', command='automode', mode=1}
+            e:tag{'var', name='s.automodewait', data=0}
+            e:tag{'voplay', id='7', file='voice.ogg'}
+            assert(e:var('s.status.automode') == '1')
+        )", "auto voice setup"), "auto mode with a tracked voice channel");
+        auto_voice.SetWaiting(true);
+        auto_voice.RunEnterFrame();
+        Check(auto_voice.IsWaiting() && voice_sounds.IsPlaying("7"),
+              "empty syncse blocks auto while a tracked voice channel plays");
+        Check(auto_voice.DoString(
+            "e:tag{'vstop', id='7', time='0'}; "
+            "e:tag{'seplay', id='8', file='sfx.ogg'}", "auto voice to SE"),
+            "stop the voice and start an ordinary SE");
+        auto_voice.RunEnterFrame();
+        Check(voice_sounds.IsPlaying("8"), "ordinary SE channel is playing");
+        Check(auto_voice.DoString("assert(e:var('s.status.automode')=='1')",
+                                  "auto survives voice end"), "auto mode stays active");
+        Check(!auto_voice.IsWaiting(),
+              "empty syncse does not block on a non-voice SE channel");
+        Check(auto_voice.DoString(
+            "e:tag{'voice', file='voice2.ogg'}; e:tag{'/voice'}",
+            "auto-id voice tag"), "play [voice] without an explicit id");
+        auto_voice.SetWaiting(true);
+        auto_voice.RunEnterFrame();
+        Check(auto_voice.IsWaiting() && voice_sounds.IsPlaying("voice:1"),
+              "auto-id [voice] blocks empty syncse and /voice is a no-op");
+        Check(auto_voice.DoString("e:tag{'vstop', id='voice:1', time='0'}",
+                                  "stop auto-id voice"), "stop the auto-id voice");
+        auto_voice.RunEnterFrame();
+        Check(!auto_voice.IsWaiting(), "auto advances after the auto-id voice ends");
+        Check(auto_voice.DoString("e:tag{'exec', command='automode', mode=0}",
+                                  "auto voice cleanup"), "stop auto voice fixture");
+    }
 
     Check(lua.DoString(R"(
         assert(e:var('unassigned_parameter') == '0')
@@ -815,6 +897,38 @@ int main(int argc, char** argv) {
     Check(events.DoString("assert(overs==1 and qcalls==5)", "touch click"),
           "a touch click without hover still supplies its pressed rollover");
 
+    // A hovered button whose over handler was refused (framework waitflag
+    // still up in the real title flow) leaves hover_id_ cached while
+    // btn.cursor is nil. Clicking the same point must retry over; otherwise
+    // btn_clickex runs with a nil cursor and the button stays dead until the
+    // pointer leaves and re-enters.
+    add_hit_layer("500.6", "850");
+    Check(events.DoString(R"(
+        retry_overs=0; retry_clicks=0; allow_cursor=false
+        btn={cursor=nil, name='ttl1'}
+        function retry_over(e,p)
+            retry_overs=retry_overs+1
+            if allow_cursor then btn.cursor=p.key end
+        end
+        function retry_click(e,p) retry_clicks=retry_clicks+1 end
+        e:tag{'lyevent', id='500.6', type='click', handler='calllua',
+              ['function']='retry_click', key='1', over='retry_over'}
+        e:tag{'lyevent', id='500.6', type='rollover', handler='calllua',
+              ['function']='retry_over'}
+    )", "cursor retry setup"), "register retry button");
+    events.SetMousePoint(850,50);
+    Check(events.DoString("assert(retry_overs==1 and btn.cursor==nil)", "refused hover"),
+          "hover rollover runs once while cursor establishment is refused");
+    events.ClickAt(850,50); events.RunEnterFrame();
+    Check(events.DoString("assert(retry_overs==2 and retry_clicks==1 and btn.cursor==nil)",
+                          "blocked click retry"),
+          "click at the cached hover target retries the refused over handler");
+    Check(events.DoString("allow_cursor=true", "allow cursor"), "enable cursor in retry test");
+    events.ClickAt(850,50); events.RunEnterFrame();
+    Check(events.DoString("assert(btn.cursor=='1' and retry_overs==3 and retry_clicks==2)",
+                          "cursor established on retry"),
+          "retry over handler establishes btn.cursor and the click still lands");
+
     // A different click target must not leak the previous target's cursor
     // into button2_rollover. Both framework cursor spellings are cleared
     // before the pressed rollover runs, preventing stale button definitions.
@@ -900,17 +1014,236 @@ int main(int argc, char** argv) {
     for (int i=0; i<100; ++i) Check(events.CallGlobal("nested.callbacks.tick"), "invoke dotted callback");
     Check(lua_gettop(events.state()) == stack_top, "dotted callbacks must not leak parent tables on the Lua stack");
 
+    Check(events.DoString(R"(
+        e:tag{'chgmsg', id='hist'}
+        e:tag{'rp'}
+        e:tag{'writebacklog', mode='0'}
+        e:tag{'backlog', allow='1', includefont='1', clear='1'}
+        e:tag{'font', size='30'}
+        e:tag{'print', data='page1'}
+        e:tag{'rt'}
+        e:tag{'print', data='page2'}
+        e:tag{'var', name='t.mt', system='get_message_tags', id='hist', allfont='1'}
+        assert(e:var('t.mt.size') == '5', 'mt.size='..tostring(e:var('t.mt.size')))
+        assert(e:var('t.mt.2') == 'print,data,page1')
+        assert(e:var('t.mt.3') == 'rt')
+        assert(e:var('t.mt.4') == 'print,data,page2')
+        e:tag{'writebacklog', mode='1'}
+        e:tag{'rp'}
+        e:tag{'var', name='t.bs', system='get_backlog_size'}
+        assert(e:var('t.bs') == '1', 'backlog size='..tostring(e:var('t.bs')))
+        e:tag{'var', name='t.bt', system='get_backlog_tags', page='0', allfont='1'}
+        assert(e:var('t.bt.size') == '5', 'bt.size='..tostring(e:var('t.bt.size')))
+        assert(e:var('t.bt.2') == 'print,data,page1')
+        assert(e:var('t.bt.3') == 'rt')
+        assert(e:var('t.bt.4') == 'print,data,page2')
+        e:tag{'backlog', clear='1'}
+        e:tag{'var', name='t.bs2', system='get_backlog_size'}
+        assert(e:var('t.bs2') == '0')
+        e:tag{'rp'}
+        e:tag{'chgmsg', id='dialogue'}
+    )", "message tags/backlog"), "get_message_tags/get_backlog_* pseudo arrays and backlog clear");
+
+    // Full keyconfig role dispatch: unconfigured roles fall back to the core
+    // default keymap (Space hide, Up backlog, A auto, Shift skip toggle,
+    // Ctrl hold); explicit keyconfig overrides accept comma/space separators;
+    // explicit empty keys disable a role; toggles are edge-driven.
+    Check(events.DoString(R"(
+        role_hidein=0; role_hideout=0; role_backlogin=0; role_backlogout=0
+        role_autoin=0; role_autoout=0
+        function role_on_hidein(e) role_hidein=role_hidein+1 end
+        function role_on_hideout(e) role_hideout=role_hideout+1 end
+        function role_on_backlogin(e) role_backlogin=role_backlogin+1 end
+        function role_on_backlogout(e) role_backlogout=role_backlogout+1 end
+        function role_on_autoin(e) role_autoin=role_autoin+1 end
+        function role_on_autoout(e) role_autoout=role_autoout+1 end
+        e:tag{'setonhidein', handler='calllua', ['function']='role_on_hidein'}
+        e:tag{'setonhideout', handler='calllua', ['function']='role_on_hideout'}
+        e:tag{'setonbacklogin', handler='calllua', ['function']='role_on_backlogin'}
+        e:tag{'setonbacklogout', handler='calllua', ['function']='role_on_backlogout'}
+        e:tag{'setonautomodein', handler='calllua', ['function']='role_on_autoin'}
+        e:tag{'setonautomodeout', handler='calllua', ['function']='role_on_autoout'}
+        e:tag{'hide', allow='1', window='500.1'}
+        e:tag{'avoid', file='avoid.png', windowbutton='1'}
+    )", "role handlers"), "register role event handlers and hide/avoid config");
+    Check(compositor.GetLayerInfo("500.1").visible, "role fixture layer starts visible");
+    events.PushKeyDown(32); events.RunEnterFrame(); events.PushKeyUp(32); events.EndFrame();
+    Check(!compositor.GetLayerInfo("500.1").visible &&
+          events.DoString("assert(role_hidein==1 and role_hideout==0)", "hide in"),
+          "default role 3 (Space) enters hide mode, hides the window list and fires hidein once");
+    events.PushKeyDown(32); events.RunEnterFrame(); events.PushKeyUp(32); events.EndFrame();
+    Check(compositor.GetLayerInfo("500.1").visible &&
+          events.DoString("assert(role_hidein==1 and role_hideout==1)", "hide out"),
+          "default role 4 (same Space key) toggles hide off and restores the saved visibility");
+    Check(events.DoString("e:tag{'exec', command='hide'}; assert(role_hidein==2)", "exec hide") &&
+          !compositor.GetLayerInfo("500.1").visible,
+          "[exec command=hide] uses the same hide-mode state machine");
+    Check(events.DoString("e:tag{'hide', allow='0'}; assert(role_hideout==2)", "hide disable") &&
+          compositor.GetLayerInfo("500.1").visible,
+          "disabling hide while active exits the mode and restores visibility");
+    events.PushKeyDown(32); events.RunEnterFrame(); events.PushKeyUp(32); events.EndFrame();
+    Check(compositor.GetLayerInfo("500.1").visible,
+          "hide allow=0 disables the Space role as well");
+
+    events.PushKeyDown(38); events.RunEnterFrame(); events.PushKeyUp(38); events.EndFrame();
+    Check(events.DoString("assert(role_backlogin==1 and role_backlogout==0)", "backlog in"),
+          "default role 5 (Up) fires the backlog-in handler");
+    Check(events.DoString(
+        "e:tag{'keyconfig', role='5', keys=''}; "
+        "e:tag{'keyconfig', role='6', keys='38, 39'}; assert(role_backlogin==1)",
+        "backlog role override"), "keyconfig accepts comma and whitespace separated key ids");
+    events.PushKeyDown(38); events.RunEnterFrame(); events.PushKeyUp(38); events.EndFrame();
+    Check(events.DoString("assert(role_backlogin==1 and role_backlogout==1)", "backlog out"),
+          "role 5 disabled and role 6 bound to 38 only fires backlog-out");
+
+    events.PushKeyDown(65); events.RunEnterFrame(); events.PushKeyUp(65); events.EndFrame();
+    Check(events.DoString("assert(role_autoin==1 and role_autoout==0 and "
+                          "e:var('s.status.automode')=='1')", "auto in"),
+          "default role 9 (A) enables auto mode and fires autoin");
+    Check(events.DoString("e:tag{'keyconfig', role='10', keys='66'}", "auto out role"),
+          "bind explicit auto-out role");
+    events.PushKeyDown(66); events.RunEnterFrame(); events.PushKeyUp(66); events.EndFrame();
+    Check(events.DoString("assert(role_autoin==1 and role_autoout==1 and "
+                          "e:var('s.status.automode')=='0')", "auto out"),
+          "role 10 disables auto mode and fires autoout");
+
+    events.PushKeyDown(16); events.RunEnterFrame(); events.PushKeyUp(16); events.EndFrame();
+    Check(events.DoString("assert(e:var('s.status.commandskip')=='1')", "skip in"),
+          "default Shift role 12 enables command skip");
+    events.PushKeyDown(16); events.RunEnterFrame(); events.PushKeyUp(16); events.EndFrame();
+    Check(events.DoString("assert(e:var('s.status.commandskip')=='0')", "skip toggle out"),
+          "the same Shift key mapped to role 13 toggles command skip off");
+    Check(events.DoString(
+        "e:tag{'keyconfig', role='12', keys=''}; e:tag{'keyconfig', role='13', keys=''}; "
+        "assert(e:var('s.status.commandskip')=='0')", "skip roles cleared"),
+        "explicit empty keyconfig disables skip roles");
+    events.PushKeyDown(16); events.RunEnterFrame(); events.PushKeyUp(16); events.EndFrame();
+    Check(events.DoString("assert(e:var('s.status.commandskip')=='0')", "skip stays off"),
+          "a disabled role does not fall back to the default Shift binding");
+    // A key callback runs synchronously during the edge dispatch. Starting
+    // command skip and mapping that same key to role 13 (stop) must not stop
+    // the mode in the frame that started it; the new mapping applies to the
+    // next physical edge.
+    Check(events.DoString(R"(
+        function role_skip_start(e, p)
+            e:tag{'keyconfig', role='12', keys=''}
+            e:tag{'keyconfig', role='13', keys='114'}
+            e:tag{'exec', command='skip', mode='1'}
+        end
+        e:tag{'setonpush', key='114', handler='calllua', ['function']='role_skip_start'}
+    )", "skip start callback"), "register the skip-start key callback");
+    events.PushKeyDown(114); events.RunEnterFrame(); events.PushKeyUp(114); events.EndFrame();
+    Check(events.DoString("assert(e:var('s.status.commandskip')=='1')", "skip survives start edge"),
+          "role 13 mapped by the start callback does not stop skip on the same edge");
+    events.PushKeyDown(114); events.RunEnterFrame(); events.PushKeyUp(114); events.EndFrame();
+    Check(events.DoString("assert(e:var('s.status.commandskip')=='0')", "skip stop next edge"),
+          "the newly mapped role 13 stop key works on the next physical edge");
+
+    Check(events.DoString(
+        "e:tag{'keyconfig', role='15', keys='67'}; "
+        "e:tag{'keyconfig', role='16', keys='67'}", "avoid roles"), "bind avoid roles");
+    events.PushKeyDown(67); events.RunEnterFrame(); events.PushKeyUp(67); events.EndFrame();
+    Check(events.DoString("assert(e:var('s.status.avoid')=='1')", "avoid in"),
+          "role 15 enters avoid mode when [avoid file=] is configured");
+    events.PushKeyDown(67); events.RunEnterFrame(); events.PushKeyUp(67); events.EndFrame();
+    Check(events.DoString("assert(e:var('s.status.avoid')=='0')", "avoid out"),
+          "the same key bound to role 16 toggles avoid off");
+    Check(events.DoString("e:tag{'avoid'}", "clear avoid config"),
+          "removing avoid config is accepted");
+    events.PushKeyDown(67); events.RunEnterFrame(); events.PushKeyUp(67); events.EndFrame();
+    Check(events.DoString("assert(e:var('s.status.avoid')=='0')", "avoid without config"),
+          "avoid cannot activate without a configured overlay file");
+
+    // [trans] type/input semantics from the core transition reference:
+    // type 0 cuts without a wait; type 1/2 start a transition whose wait is
+    // held and whose input policy comes from [trans input=] (not [wait]).
+    {
+        artc::Compositor transition_scene;
+        artc::LuaEngine transition;
+        Check(transition.Init(&packs, ini, "android", 1280, 720, &transition_scene),
+              "transition engine init");
+        Check(transition.DoString(
+            "e:tag{'trans', type='0', time='1000', input='1'}; e:tag{'wait', input='1'}",
+            "type0 cut"), "type=0 transition executes");
+        Check(!transition_scene.TransitionActive() && !transition.HasWaitState(),
+              "type=0 cuts immediately: no capture and no following wait");
+        Check(transition.DoString(
+            "e:tag{'trans', type='1', time='500', rule='unused', input='1'}; e:tag{'wait', input='1'}",
+            "type1 fade"), "type=1 transition starts");
+        Check(transition_scene.TransitionActive() && transition.HasWaitState(),
+              "type=1 fade starts a transition and the following wait holds for it");
+        transition.PushKeyDown(13); transition.RunEnterFrame();
+        transition.PushKeyUp(13); transition.EndFrame();
+        Check(!transition.HasWaitState(),
+              "input=1 allows a click to finish the transition wait early");
+        Check(transition.DoString(
+            "e:tag{'trans', type='1', time='500', input='0'}; e:tag{'wait', input='1'}",
+            "type1 input0"), "input=0 transition starts");
+        transition.PushKeyDown(13); transition.RunEnterFrame();
+        transition.PushKeyUp(13); transition.EndFrame();
+        Check(transition.HasWaitState(),
+              "input=0 forbids input from skipping the transition even when [wait input=1]");
+        transition.SetWaiting(false);
+        Check(transition.DoString(
+            "e:tag{'trans', type='1', time='500', input='2'}; e:tag{'wait', input='1'}",
+            "type1 input2"), "input=2 transition starts");
+        transition.PushKeyDown(13); transition.RunEnterFrame();
+        transition.PushKeyUp(13); transition.EndFrame();
+        Check(transition.HasWaitState(),
+              "input=2 ignores an ordinary click while skip mode is off");
+        transition.PushKeyDown(17); transition.RunEnterFrame();
+        Check(!transition.IsWaiting() && !transition.HasWaitState(),
+              "input=2 finishes the transition once skip mode becomes active");
+        transition.PushKeyUp(17); transition.EndFrame();
+        transition.SetWaiting(false);
+        Check(transition.DoString(
+            "e:tag{'keyconfig', role='14', keys=''}; e:tag{'trans', type='1', time='500', input='2'}; "
+            "e:tag{'wait', input='1'}", "type1 input2 disabled ctrl"), "skip-disabled transition starts");
+        transition.PushKeyDown(17); transition.RunEnterFrame(); transition.IsWaiting();
+        Check(transition.HasWaitState(),
+              "empty role 14 disables Ctrl skip, so input=2 keeps holding");
+        transition.PushKeyUp(17); transition.EndFrame();
+        transition.SetWaiting(false);
+        Check(transition.DoString(
+            "e:tag{'trans', type='1', time='500'}; e:tag{'trans', type='0'}", "cancel transition"),
+            "type=0 can cancel a running transition");
+        Check(!transition_scene.TransitionActive(), "type=0 cancels an active transition");
+        Check(transition.DoString(
+            "e:tag{'trans', type='1', time='200', input='1'}; e:tag{'wait', input='1'}",
+            "type1 default time"), "type=1 transition with explicit time starts");
+        Check(transition.HasWaitState(), "transition wait is active for remaining-time test");
+        transition.SetWaiting(false);
+    }
+
     // A tiny pack containing only synthetic scripts tests re-entrant native
     // dispatch: the Lua callback replaces the script being executed.
     std::string scene_tga(18, 0);
     scene_tga[2] = 2; scene_tga[12] = 1; scene_tga[14] = 1;
     scene_tga[16] = 32; scene_tga[17] = 0x28;
     scene_tga.append("\xff\0\0\xff", 4);
+    // Minimal compiled ASB fixture: label/tag/label/tag nodes at 0..3 with
+    // source line numbers 10 and 20 on the tag nodes.
+    std::vector<uint8_t> compiled_bytes = {'A', 'S', 'B', 0, 0};
+    auto asb_u32 = [&](uint32_t v) {
+        for (int i = 0; i < 4; ++i) compiled_bytes.push_back((v >> (8 * i)) & 0xFF);
+    };
+    auto asb_str = [&](const std::string& s) {
+        asb_u32(static_cast<uint32_t>(s.size()));
+        compiled_bytes.insert(compiled_bytes.end(), s.begin(), s.end());
+        compiled_bytes.push_back(0);
+    };
+    asb_u32(4);
+    asb_u32(1); asb_str("start");
+    asb_u32(0); asb_str("stepA"); asb_u32(10); asb_u32(0);
+    asb_u32(1); asb_str("skipme");
+    asb_u32(0); asb_str("stepB"); asb_u32(20); asb_u32(0);
+    const std::string compiled_asb(compiled_bytes.begin(), compiled_bytes.end());
     const std::map<std::string,std::string> files = {
         {"flow_main.iet", "*start\n[stepFM0]\n[call file=\"flow_sub.iet\" label=\"sub\"]\n[stepFM2]\n[return]\n"},
-         {"flow_sub.iet", "*sub\n[stepFS1]\n[stepFS2]\n[return]\n"},
-         {"image.tga", scene_tga},
-         {"font.ttf", "synthetic font placeholder"},
+        {"flow_sub.iet", "*sub\n[stepFS1]\n[stepFS2]\n[return]\n"},
+        {"image.tga", scene_tga},
+        {"font.ttf", "synthetic font placeholder"},
+        {"compiled.asb", compiled_asb},
         {"main.iet", "*main\n[calllua function=redirect]\n[calllua function=wrong]\n[stop]\n"},
         {"next.iet", "*next\n[calllua function=right]\n"},
         {"menu.iet", "*menu\n[calllua function=right]\n[return]\n"},
@@ -919,6 +1252,13 @@ int main(int argc, char** argv) {
         {"park.iet", "*park\n[call file=\"ui.iet\" label=\"ui\"]\n[calllua function=dlgright]\n[stop]\n"},
         {"menu2.iet", "*menu2\n[calllua function=dlgright]\n[return]\n"},
         {"ui.iet", "*ui\n[stop]\n"},
+        {"qsave_story.iet",
+         "*main\n[call label=\"open\"]\n[calllua function=\"qafter_choice\"]\n[stop]\n"
+         "*open\n[jump label=\"select\"]\n"
+         "*select\n[stop]\n"
+         "*select_exit\n[calllua function=\"qchoice_done\"]\n[return]\n"
+         "*popfunc02\n[calllua function=\"qsave_fnpush\"]\n"},
+        {"save.iet", "*save\n[calllua function=\"qsave_commit\"]\n[return]\n"},
         {"branch.iet", "*branch\n"
                        "[if estimate=\"$t.flag == 1\"]\n[calllua function=hitA]\n"
                        "[elseif estimate=\"$t.flag == 2\"]\n[calllua function=hitB]\n"
@@ -1094,6 +1434,50 @@ int main(int argc, char** argv) {
           "return-ui call round-trips to the same story cursor and wait");
     Check(script.DoString("assert(#e:getScriptStack()==1)", "round-trip stack"),
           "no frames leak across the menu round-trip");
+
+    // QSAVE while a [stop]-parked choice screen is open. The event handler
+    // jumps through a popfuncNN function-stack thunk (fn.push) into a save
+    // script; the save's [return] must resume the halted choice, not pop the
+    // choice caller frame. Otherwise the story advances behind the still-open
+    // choice and a second save sees a backlog block that no longer matches
+    // the active selection (backlog.lua pairs(nil) crash).
+    Check(script.DoString(
+              "qsaves=0; qafter=0; qchoice=0; "
+              "function qsave_fnpush(e) e:tag{'jump',file='save.iet',label='save'} end; "
+              "function qsave_commit(e) qsaves=qsaves+1 end; "
+              "function qafter_choice(e) qafter=qafter+1 end; "
+              "function qchoice_done(e) qchoice=qchoice+1 end",
+              "qsave halted-choice callbacks"), "define qsave halted-choice callbacks");
+    Check(runner.Jump("qsave_story.iet", "main"), "load qsave choice scenario");
+    for (int i = 0; i < 8 && !runner.Halted(); ++i) runner.ExecuteLine(script);
+    Check(runner.Halted() && runner.CurrentFile() == "qsave_story.iet",
+          "choice scenario parks on its [stop]");
+    for (int save = 1; save <= 2; ++save) {
+        const auto qev = runner.BeginEvent(script);
+        Check(qev != 0, "qsave event opens on halted choice");
+        Check(runner.Jump("qsave_story.iet", "popfunc02"),
+              "event jumps to the function-stack thunk");
+        runner.EndEvent(qev);
+        for (int i = 0; i < 8 && !runner.Halted(); ++i) runner.ExecuteLine(script);
+        const std::string qcheck =
+            "assert(qsaves==" + std::to_string(save) +
+            " and qafter==0); assert(#e:getScriptStack()==2)";
+        Check(script.DoString(qcheck, "qsave halted-choice state"),
+              "save returns to the halted choice and preserves its caller frame");
+        Check(runner.Halted() && runner.CurrentFile() == "qsave_story.iet" &&
+                  runner.CurrentIndex() == 7,
+              "repeated QSAVE keeps the choice [stop] as the current position");
+    }
+    Check(runner.Jump("qsave_story.iet", "select_exit"),
+          "choice exits after the repeated QSAVE");
+    for (int i = 0; i < 8 && !runner.Halted(); ++i) runner.ExecuteLine(script);
+    Check(script.DoString(
+              "assert(qsaves==2 and qchoice==1 and qafter==1); "
+              "assert(#e:getScriptStack()==1)",
+              "qsave choice exit"),
+          "choice exit consumes the preserved caller frame exactly once");
+    Check(runner.Halted() && runner.CurrentFile() == "qsave_story.iet",
+          "story continues to its next [stop] after the choice exit");
 
     // Text .iet conditionals: [if]/[elseif]/[else]/[/if] compile to branch
     // metadata so only the taken branch runs (they used to fall through and
@@ -2084,6 +2468,513 @@ int main(int argc, char** argv) {
               "unsupported save preserves old slot bytes");
         scene.DeleteLayer("video");
         std::filesystem::remove_all(slot_dir);
+    }
+    // Native backlog history survives an ARCV checkpoint: completed pages and
+    // the writebacklog/backlog configuration are restored; the currently open
+    // page is intentionally rebuilt by onLoad and starts empty.
+    {
+        const auto slot_dir = std::filesystem::temp_directory_path() /
+            ("artemis-checkpoint-backlog-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        std::filesystem::create_directories(slot_dir);
+        artc::Compositor scene;
+        scene.Init(32,32);
+        scene.SetPackManager(&fixture);
+        scene.SetSaveDirectory(slot_dir.string());
+        artc::LuaEngine engine;
+        engine.SetSaveDir(slot_dir.string());
+        Check(engine.Init(&fixture,ini,"android",32,32,&scene),"init backlog checkpoint engine");
+        Check(engine.DoString(R"(
+            e:tag{'writebacklog', mode='1'}
+            e:tag{'backlog', allow='1', includefont='1', clear='1'}
+            e:tag{'chgmsg', id='hist'}
+            e:tag{'font', face='font.ttf', size=10, width=30}
+            e:tag{'print', data='PAGE-A'}
+            e:tag{'rt'}
+            e:tag{'print', data='PAGE-B'}
+            e:tag{'rp'}
+            e:tag{'print', data='OPEN'}
+            e:tag{'var', name='t.bs', system='get_backlog_size'}
+            e:tag{'var', name='t.bt', system='get_backlog_tags', page='0', allfont='1'}
+            assert(e:var('t.bs') == '1' and e:var('t.bt.size') == '5',
+                   'bs='..tostring(e:var('t.bs'))..' bt='..tostring(e:var('t.bt.size')))
+        )","prepare backlog checkpoint"),"one completed backlog page exists before save");
+        Check(engine.SaveSnapshot("backlog.dat"),"save checkpoint with native backlog");
+        Check(engine.DoString(R"(
+            e:tag{'backlog', allow='1', includefont='0', clear='1'}
+            e:tag{'writebacklog', mode='0'}
+            e:tag{'rp'}
+        )","clear backlog before reload"),"clear native backlog before load");
+        Check(engine.LoadSnapshot("backlog.dat"),"load checkpoint with native backlog");
+        Check(engine.DoString(R"(
+            e:tag{'var', name='t.bs', system='get_backlog_size'}
+            e:tag{'var', name='t.bt', system='get_backlog_tags', page='0', allfont='1'}
+            assert(e:var('t.bs') == '1' and e:var('t.bt.size') == '5')
+            e:tag{'chgmsg', id='hist'}
+            e:tag{'font', face='font.ttf', size=10, width=30}
+            e:tag{'print', data='AFTER'}
+            e:tag{'rp'}
+            e:tag{'var', name='t.bs2', system='get_backlog_size'}
+            assert(e:var('t.bs2') == '2')
+        )","verify restored backlog and settings"),
+              "checkpoint restores completed backlog pages and writebacklog/backlog configuration");
+        std::filesystem::remove_all(slot_dir);
+    }
+    // Logical BGM continuity: the current bgm target file/loop/gain/pan is
+    // saved and restored before onLoad; the framework can still stop or
+    // replace it, and SE/voice remain script-owned.
+    {
+        const auto slot_dir = std::filesystem::temp_directory_path() /
+            ("artemis-checkpoint-bgm-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        std::filesystem::create_directories(slot_dir);
+        Output bgm_output;
+        artc::AudioChannels bgm_sounds(bgm_output);
+        artc::LuaEngine bgm_engine;
+        bgm_engine.SetSaveDir(slot_dir.string());
+        Check(bgm_engine.Init(&packs, ini, "android", 1280, 720, nullptr,
+                              &bgm_output, &bgm_sounds), "init BGM checkpoint engine");
+        Check(bgm_engine.DoString(R"(
+            e:tag{'splay', file='bgm.ogg', gain='700', loop='1'}
+            e:tag{'span', pan='-400', time='0'}
+        )", "play BGM before save"), "play a looping BGM with target gain and pan");
+        Check(bgm_sounds.IsPlaying("bgm"), "BGM is playing before save");
+        Check(bgm_engine.SaveSnapshot("bgm.dat"), "save checkpoint with BGM");
+        bgm_output.voices.clear(); // model the backend stop performed by load
+        Check(bgm_engine.LoadSnapshot("bgm.dat"), "load checkpoint with BGM");
+        Check(bgm_sounds.IsPlaying("bgm"), "BGM is restored before onLoad");
+        auto &restored_bgm = bgm_output.File("bgm.ogg");
+        Check(restored_bgm.gain == 700 && restored_bgm.pan == -400 && restored_bgm.loop,
+              "BGM file/loop/gain/pan restore from target state");
+        Check(bgm_engine.DoString(R"(
+            function bgm_stop_on_load(e, p) e:tag{'sstop', time='0'} end
+            e:setEventHandler{onLoad='bgm_stop_on_load'}
+        )", "stop BGM in onLoad"), "register an onLoad that stops BGM");
+        bgm_output.voices.clear(); // model the backend stop performed by load
+        Check(bgm_engine.LoadSnapshot("bgm.dat"), "load checkpoint with onLoad stop");
+        Check(!bgm_sounds.IsPlaying("bgm"),
+              "framework onLoad can stop the restored BGM");
+        std::filesystem::remove_all(slot_dir);
+    }
+    // BOWG read-node import through LoadSystemData: native 0-based node
+    // indices map through the compiled ASB line table; labels and text .iet
+    // sets are skipped, and the imported history is persisted on the next
+    // SaveSystemData.
+    {
+        const auto slot_dir = std::filesystem::temp_directory_path() /
+            ("artemis-bowg-import-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        std::filesystem::create_directories(slot_dir);
+        std::vector<uint8_t> payload;
+        auto p32 = [&](uint32_t v) {
+            for (int i = 0; i < 4; ++i) payload.push_back((v >> (8 * i)) & 0xFF);
+        };
+        auto pstr = [&](const std::string& s) {
+            p32(static_cast<uint32_t>(s.size()));
+            payload.insert(payload.end(), s.begin(), s.end());
+        };
+        p32(2);
+        pstr("compiled.asb"); p32(4); p32(0); p32(1); p32(2); p32(3);
+        pstr("legacy.iet"); p32(1); p32(0);
+        const auto globals_at = payload.size();
+        p32(1); pstr("g.from_bowg"); pstr("1");
+        const auto globals_dir = payload.size();
+        p32(1); p32(0); p32(2);
+        p32(2); p32(static_cast<uint32_t>(globals_at)); p32(1); p32(0);
+        p32(static_cast<uint32_t>(globals_dir));
+        std::vector<uint8_t> bowg = {'B', 'O', 'W', 'G', 0xeb, 3, 0, 0};
+        for (int i = 0; i < 4; ++i)
+            bowg.push_back(static_cast<uint8_t>((payload.size() >> (8 * i)) & 0xFF));
+        uLongf compressed = compressBound(payload.size());
+        std::vector<uint8_t> cbuf(compressed);
+        Check(compress2(cbuf.data(), &compressed, payload.data(), payload.size(), 6) == Z_OK,
+              "compress synthetic BOWG");
+        bowg.insert(bowg.end(), cbuf.begin(), cbuf.begin() + static_cast<std::ptrdiff_t>(compressed));
+        Check(artc::WriteSaveFile((slot_dir / "saveg.dat").string(), bowg),
+              "write synthetic BOWG");
+        artc::LuaEngine native;
+        native.SetSaveDir(slot_dir.string());
+        Check(native.Init(&fixture, ini, "android", 32, 32), "init native BOWG import engine");
+        Check(native.DoString("assert(e:var('g.from_bowg')=='1')", "native globals load"),
+              "BOWG globals still load after read-line import");
+        Check(native.SaveSystemData(), "save imported read history");
+        std::vector<uint8_t> aread;
+        Check(artc::ReadSaveFile((slot_dir / "aread_compat.dat").string(), aread),
+              "native import persists aread_compat.dat on the next system save");
+        artc::ReadHistory history;
+        Check(artc::ReadHistory::Decode(aread, history), "decode imported read history");
+        Check(history.Contains("compiled.asb", 10) && history.Contains("compiled.asb", 20) &&
+                  !history.Contains("compiled.asb", 0) && !history.Contains("compiled.asb", 1) &&
+                  !history.Contains("legacy.iet", 1),
+              "compiled ASB native nodes map to source positions; labels and IET are skipped");
+        std::filesystem::remove_all(slot_dir);
+    }
+    // ---- native tag/event coverage + Lua audio API -----------------------
+    {
+        // e:setMasterVolume/setBgmVolume/setSeVolume/setVoiceVolume,
+        // var system=get_sound_info, e:exit, and their interaction with the
+        // existing splay/seplay/voice/sfade paths.
+        Output api_out;
+        artc::AudioChannels api_sounds(api_out);
+        artc::LuaEngine api;
+        Check(api.Init(&packs, ini, "android", 1280, 720, nullptr, nullptr, &api_sounds),
+              "init audio API engine");
+        Check(api.DoString(R"LUA(
+            -- BGM absent: playing=0, gain=1000, pan=0; no SE channels.
+            e:tag{'var', name='t.snd', system='get_sound_info'}
+            assert(e:var('t.snd.playing')=='0' and e:var('t.snd.gain')=='1000'
+                   and e:var('t.snd.pan')=='0' and e:var('t.snd.size')=='0')
+            -- Defaults (all volumes 1.0) must leave script gains unchanged.
+            e:tag{'splay', file='bgm.ogg', gain='800', loop='1'}
+            e:tag{'seplay', id='2', file='se.ogg', gain='1000', pan='-500'}
+            e:tag{'voice', id='3', file='voice.ogg', gain='600', pan='250'}
+            e:tag{'var', name='t.snd', system='get_sound_info'}
+            assert(e:var('t.snd.playing')=='1' and e:var('t.snd.gain')=='800'
+                   and e:var('t.snd.pan')=='0', 'bgm top level')
+            assert(e:var('t.snd.size')=='2', 'two non-BGM channels')
+            assert(e:var('t.snd.0.id')=='2' and e:var('t.snd.0.playing')=='1'
+                   and e:var('t.snd.0.gain')=='1000' and e:var('t.snd.0.pan')=='-500')
+            assert(e:var('t.snd.1.id')=='3' and e:var('t.snd.1.playing')=='1'
+                   and e:var('t.snd.1.gain')=='600' and e:var('t.snd.1.pan')=='250')
+            -- id query: only that non-BGM channel.
+            e:tag{'var', name='t.one', system='get_sound_info', id='3'}
+            assert(e:var('t.one.playing')=='1' and e:var('t.one.gain')=='600'
+                   and e:var('t.one.pan')=='250')
+            -- Absent id: only name.playing=0 is written.
+            e:tag{'var', name='t.none', system='get_sound_info', id='nope'}
+            assert(e:var('t.none.playing')=='0' and e:var('t.none.gain')==''
+                   and e:var('t.none.pan')=='')
+            -- id=bgm is not in the non-BGM query space.
+            e:tag{'var', name='t.bgmq', system='get_sound_info', id='bgm'}
+            assert(e:var('t.bgmq.playing')=='0' and e:var('t.bgmq.gain')=='')
+        )LUA", "get_sound_info shape"), "get_sound_info reports BGM and sorted non-BGM channel pseudo-array");
+        Check(api_out.File("bgm.ogg").gain == 800 && api_out.File("se.ogg").gain == 1000 &&
+              api_out.File("voice.ogg").gain == 600,
+              "default volume state leaves existing script gains untouched");
+        Check(api.DoString(R"LUA(
+            -- master*bgm, master*se, master*voice at the tag boundary.
+            e:tag{'sstop', time='0'}; e:tag{'sestop', id='2', time='0'}; e:tag{'vstop', id='3', time='0'}
+            e:setMasterVolume(0.5); e:setBgmVolume(0.5); e:setSeVolume(1.0); e:setVoiceVolume(1.0)
+            e:tag{'splay', file='scaled_bgm.ogg', gain='1000', loop='1'}
+            e:tag{'seplay', id='20', file='scaled_se.ogg', gain='1000'}
+            e:tag{'voice', id='30', file='scaled_voice.ogg', gain='1000'}
+            e:tag{'var', name='t.scaled', system='get_sound_info'}
+            assert(e:var('t.scaled.gain')=='250' and e:var('t.scaled.size')=='2',
+                   'get_sound_info reports the scaled target gain')
+            e:setVoiceVolume(0.25) -- retarget the already playing voice track
+            e:tag{'sfade', gain='800', time='0'} -- sfade target goes through master*bgm
+        )LUA", "volume scaling"), "volume setters clamp to 0..1 and scale BGM/SE/voice targets");
+        Check(api_out.File("scaled_bgm.ogg").gain == 200 && api_out.File("scaled_se.ogg").gain == 500 &&
+              api_out.File("scaled_voice.ogg").gain == 125 && api_out.File("scaled_voice.ogg").pan == 0,
+              "sfade target scales by master*bgm and a voice-volume change retargets current playback");
+        Check(api.DoString("e:setMasterVolume(1); e:setBgmVolume(1); e:setSeVolume(1); e:setVoiceVolume(1)",
+                           "restore volumes"), "restore volume state");
+        Check(api_out.File("scaled_bgm.ogg").gain == 800 && api_out.File("scaled_se.ogg").gain == 1000 &&
+              api_out.File("scaled_voice.ogg").gain == 1000,
+              "returning volumes to 1.0 restores current playback to the unscaled script gains");
+        Check(api.DoString("e:setMasterVolume(9); e:setBgmVolume(9); "
+                           "e:tag{'splay', file='clamp_bgm.ogg', gain='1000', loop='1'}",
+                           "volume clamp high"), "set high volumes");
+        Check(api_out.File("clamp_bgm.ogg").gain == 1000,
+              "volume setters clamp above 1.0 instead of amplifying");
+        Check(api.DoString("e:setMasterVolume(-2); "
+                           "e:tag{'splay', file='mute_bgm.ogg', gain='1000', loop='1'}",
+                           "volume clamp low"), "set negative master volume");
+        Check(api_out.File("mute_bgm.ogg").gain == 0,
+              "volume setters clamp below 0.0 to silence");
+        Check(api.DoString("e:setMasterVolume(1); e:setBgmVolume(1); "
+                           "e:tag{'splay', file='restored_bgm.ogg', gain='333', loop='1'}",
+                           "volume restore"), "restore default volume");
+        Check(api_out.File("restored_bgm.ogg").gain == 333,
+              "default volume state is identity for the script gain");
+        Check(api.DoString("e:exit()", "e:exit"), "e:exit is callable");
+        Check(api.ConsumeExitRequest() && !api.ConsumeExitRequest(),
+              "e:exit requests host quit exactly once through the existing exit flag");
+
+        // tag/event coverage: syssave, autosave, exkey, wt0, gotitle, video
+        // finish registration/dispatch and the unknown-tag audit.
+        const auto api_root = std::filesystem::temp_directory_path() /
+            ("artemis-tagapi-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        std::filesystem::create_directories(api_root);
+        artc::LuaEngine tags;
+        tags.SetSaveDir(api_root.string());
+        Check(tags.Init(&packs, ini, "android", 1280, 720), "init tag/event engine");
+        Check(tags.DoString("e:tag{'var', name='c.saved', data='yes'}; e:tag{'syssave'}",
+                            "syssave tag"), "syssave persists the system bank");
+        Check(std::filesystem::exists(api_root / "system.dat"), "syssave writes system.dat");
+        {
+            artc::LuaEngine reloaded;
+            reloaded.SetSaveDir(api_root.string());
+            Check(reloaded.Init(&packs, ini, "android", 1280, 720), "init reloaded system bank engine");
+            Check(reloaded.DoString("assert(e:var('c.saved')=='yes')", "syssave reload"),
+                  "syssave variables are restored by a fresh engine");
+        }
+        // [autosave] is inactive until the script sends the tag.
+        Check(tags.DoString("e:tag{'@'}", "default click wait"), "plain click wait");
+        Check(tags.HasWaitState() && !std::filesystem::exists(api_root / "__Autosave.dat"),
+              "autosave stays off without the tag");
+        tags.SetWaiting(false);
+        // allow=1 records state but has no click-wait trigger in compat.
+        Check(tags.DoString("e:tag{'autosave', allow='1'}; e:tag{'@'}", "autosave allow=1"),
+              "autosave allow=1 click wait");
+        Check(tags.HasWaitState() && !std::filesystem::exists(api_root / "__Autosave.dat"),
+              "autosave allow=1 does not save at an input wait");
+        tags.SetWaiting(false);
+        // allow=1 also saves when the host reports a background transition.
+        tags.NotifyBackground();
+        Check(std::filesystem::exists(api_root / "__Autosave.dat"),
+              "autosave allow=1 writes __Autosave.dat on the background lifecycle hook");
+        std::filesystem::remove(api_root / "__Autosave.dat");
+        // allow=1 saves when the script requests exit (core notify_lifecycle(0)).
+        Check(tags.DoString("e:exit()", "autosave allow=1 exit"), "e:exit with autosave allow=1");
+        Check(tags.ConsumeExitRequest() && std::filesystem::exists(api_root / "__Autosave.dat"),
+              "autosave allow=1 writes __Autosave.dat on the engine exit path");
+        std::filesystem::remove(api_root / "__Autosave.dat");
+        // allow=2 saves once when the input wait is established.
+        Check(tags.DoString("e:tag{'autosave', allow='2'}; e:tag{'@'}", "autosave allow=2"),
+              "autosave allow=2 click wait");
+        Check(tags.HasWaitState() && std::filesystem::exists(api_root / "__Autosave.dat"),
+              "autosave allow=2 writes __Autosave.dat at a click wait and preserves the wait");
+        tags.SetWaiting(false);
+        // wt0 is a click wait (core Generic0) and shares the same trigger.
+        std::filesystem::remove(api_root / "__Autosave.dat");
+        Check(tags.DoString("e:tag{'wt0'}", "wt0 wait"), "wt0 establishes a click wait");
+        Check(tags.HasWaitState() && std::filesystem::exists(api_root / "__Autosave.dat"),
+              "wt0 is a click wait and triggers autosave allow=2");
+        tags.SetWaiting(false);
+        std::filesystem::remove(api_root / "__Autosave.dat");
+        Check(tags.DoString("e:tag{'autosave', allow='0'}; e:tag{'@'}", "autosave disabled"),
+              "autosave allow=0 click wait");
+        Check(tags.HasWaitState() && !std::filesystem::exists(api_root / "__Autosave.dat"),
+              "autosave allow=0 disables the input-wait save");
+        tags.SetWaiting(false);
+        // [exkey] with a button list: only the listed key releases it.
+        Check(tags.DoString("e:tag{'exkey', btn='13'}", "exkey btn"), "exkey with a button list waits");
+        Check(tags.HasWaitState(), "exkey sets a wait state");
+        tags.PushKeyDown(14);
+        tags.RunEnterFrame();
+        tags.EndFrame();
+        Check(tags.HasWaitState(), "exkey ignores an unlisted key");
+        tags.ClickAt(10, 10);
+        tags.RunEnterFrame();
+        tags.EndFrame();
+        Check(tags.HasWaitState(), "a plain click does not release a filtered exkey wait");
+        tags.PushKeyDown(13);
+        tags.RunEnterFrame();
+        tags.EndFrame();
+        Check(!tags.HasWaitState(), "the listed exkey button releases the wait");
+        tags.PushKeyUp(13);
+        // Numeric attribute spelling ([0]="13") must work like runner 0="13".
+        Check(tags.DoString("e:tag{'exkey', [0]='13'}", "exkey numeric attr"), "exkey numeric 0 attr");
+        Check(tags.HasWaitState(), "numeric exkey button list waits");
+        tags.PushKeyDown(13);
+        tags.RunEnterFrame();
+        tags.EndFrame();
+        Check(!tags.HasWaitState(), "numeric exkey button releases the wait");
+        tags.PushKeyUp(13);
+        // Empty list = ordinary advance wait.
+        Check(tags.DoString("e:tag{'exkey'}", "exkey empty"), "exkey without buttons");
+        tags.ClickAt(10, 10);
+        tags.RunEnterFrame();
+        tags.EndFrame();
+        Check(!tags.HasWaitState(), "exkey with no usable button behaves as a click wait");
+        // [gotitle] reuses the host-polled boot-chain reset signal.
+        Check(tags.DoString("e:tag{'gotitle'}", "gotitle tag"), "gotitle requests a reboot");
+        Check(tags.ConsumeResetRequest() && !tags.ConsumeResetRequest(),
+              "gotitle reuses RequestReset exactly once");
+        // setonvideofinish/delonvideofinish: layer handler with global fallback.
+        Check(tags.DoString(R"LUA(
+            vf_calls = 0
+            function on_video_finish(e, attrs)
+                vf_calls = vf_calls + 1
+                vf_last_id = attrs.id or 'none'
+            end
+            e:tag{'setonvideofinish', id='movie.layer', handler='on_video_finish'}
+        )LUA", "register layer video handler"), "register the per-layer video finish handler");
+        Check(tags.DispatchVideoFinish("movie.layer") && tags.DoString(
+                  "assert(vf_calls==1 and vf_last_id=='movie.layer')", "layer video handler"),
+              "a natural finish of the registered layer calls the Lua global handler(e, attrs)");
+        Check(!tags.DispatchVideoFinish("other.layer") &&
+                  tags.DoString("assert(vf_calls==1)", "no other-layer handler"),
+              "an unregistered layer does not fire another layer's handler");
+        Check(tags.DoString(R"LUA(
+            e:tag{'setonvideofinish', handler='on_video_finish'}
+            e:tag{'delonvideofinish', id='movie.layer'}
+        )LUA", "global video handler"), "register the global video finish handler");
+        Check(tags.DispatchVideoFinish("movie.layer") && tags.DoString(
+                  "assert(vf_calls==2 and vf_last_id=='movie.layer')", "global fallback handler"),
+              "a layer without its own handler falls back to the global handler");
+        Check(tags.DispatchVideoFinish("") && tags.DoString(
+                  "assert(vf_calls==3 and vf_last_id=='none')", "fullscreen video handler"),
+              "a fullscreen finish uses the global handler without a layer id");
+        Check(tags.DoString("e:tag{'delonvideofinish'}", "delete global video handler"),
+              "delonvideofinish clears the global handler");
+        Check(!tags.DispatchVideoFinish("") && !tags.DispatchVideoFinish("movie.layer") &&
+                  tags.DoString("assert(vf_calls==3)", "no handler after delonvideofinish"),
+              "delonvideofinish removes the handler");
+        // file/label dispatch uses the runner jump/call hooks with the call flag.
+        std::string jump_file, jump_label, call_file, call_label;
+        tags.SetJumpHandler([&](const std::string &f, const std::string &l) {
+            jump_file = f; jump_label = l;
+        });
+        tags.SetCallHandler([&](const std::string &f, const std::string &l) {
+            call_file = f; call_label = l;
+        });
+        Check(tags.DoString("e:tag{'setonvideofinish', id='vlayer', file='system/next.iet', label='after'}",
+                            "register jump video handler"), "register a file/label video handler");
+        Check(tags.DispatchVideoFinish("vlayer") && jump_file == "system/next.iet" &&
+                  jump_label == "after" && call_file.empty(),
+              "a video finish handler without call=1 uses the jump hook");
+        Check(tags.DoString("e:tag{'setonvideofinish', id='vlayer', file='system/next.iet', label='after', call='1'}",
+                            "register call video handler"), "register a call=1 video handler");
+        Check(tags.DispatchVideoFinish("vlayer") && call_file == "system/next.iet" &&
+                  call_label == "after" && jump_label == "after",
+              "a video finish handler with call=1 uses the call hook");
+        // Unknown native tags: one WARN per name; no false positives.
+        std::vector<std::string> audit_logs;
+        artc::SetLogSink([&](int level, const std::string &message) {
+            if (level == artc::kLogWarn) audit_logs.push_back(message);
+        });
+        Check(tags.DoString(R"LUA(
+            function yesno(e, attrs) yesno_seen = (yesno_seen or 0) + 1 end
+            e:setTagFilter({mycustom = function(e, attrs) end})
+            e:tag{'definitely_unknown_tag'}
+            e:tag{'definitely_unknown_tag'}
+            e:tag{'yesno'}
+            assert(yesno_seen == 1)
+            e:tag{'setoncustomthing', handler='calllua'}
+            e:tag{'deloncustomthing'}
+            e:tag{'mycustom'}
+            e:setTagFilter(nil)
+            e:tag{'/font'}
+            e:tag{'var', name='t.audit', data='1'}
+        )LUA", "unknown tag audit"), "unknown tags warn once; globals/prefix/filter tags are not reported");
+        int unknown_total = 0, unknown_probe = 0;
+        for (const auto &message : audit_logs) {
+            if (message.rfind("unknown native tag: ", 0) == 0) {
+                ++unknown_total;
+                if (message == "unknown native tag: definitely_unknown_tag") ++unknown_probe;
+            }
+        }
+        artc::SetLogSink({});
+        Check(unknown_total == 1 && unknown_probe == 1,
+              "unknown native tag WARN is emitted once per name and skips globals, seton*/delon* and filter handlers");
+        // slider/statusbar are recognized no-ops logged once each.
+        std::vector<std::string> noop_logs;
+        artc::SetLogSink([&](int, const std::string &message) { noop_logs.push_back(message); });
+        Check(tags.DoString("e:tag{'slider'}; e:tag{'slider'}; e:tag{'statusbar'}; e:tag{'statusbar'}",
+                            "platform no-op tags"), "slider/statusbar are accepted no-ops");
+        artc::SetLogSink({});
+        int slider_logs = 0, statusbar_logs = 0;
+        for (const auto &message : noop_logs) {
+            if (message == "tag slider: recognized no-op in this build") ++slider_logs;
+            if (message == "tag statusbar: recognized no-op in this build") ++statusbar_logs;
+        }
+        Check(slider_logs == 1 && statusbar_logs == 1,
+              "slider and statusbar no-ops are logged exactly once per tag");
+        // Host-helper tags: mouse position, caption, debugprint gating, file
+        // operations bounded to the save directory, restoreFontCache logging.
+        const auto outside = api_root.parent_path() /
+            ("tagapi-outside-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".dat");
+        Check(artc::WriteSaveFile(outside.string(), {9, 8, 7}), "write traversal probe");
+        Check(artc::WriteSaveFile((api_root / "delme.dat").string(), {4, 5}), "write delete fixture");
+        Check(artc::WriteSaveFile((api_root / "src.dat").string(), {6, 7, 8}), "write copy fixture");
+        std::vector<std::string> helper_logs;
+        artc::SetLogSink([&](int, const std::string &message) { helper_logs.push_back(message); });
+        Check(tags.DoString(R"LUA(
+            -- [mouse] position is visible immediately through e:getMousePoint.
+            local p=e:getMousePoint(); assert(p.x==0 and p.y==0)
+            e:tag{'mouse', left='12.5', top='34'}
+            p=e:getMousePoint(); assert(p.x==12.5 and p.y==34)
+            e:tag{'mouse', hide='1'}; e:tag{'mouse', hide='1', autohide='500'}
+            e:tag{'caption', data='Window A'}
+            e:tag{'caption', data='Window A'}
+            e:tag{'caption', data='Window B'}
+            -- debugprint is gated exactly like core: mode!=0 and level<=configured.
+            e:tag{'debugprint', level='0', data='hidden'}
+            e:tag{'debug', mode='1', level='2'}
+            e:tag{'debugprint', level='1', data='shown'}
+            e:tag{'debugprint', level='3', data='filtered'}
+            e:tag{'debug', mode='0', level='0'}
+            e:tag{'file', command='delete', target='delme.dat'}
+            e:tag{'file', command='copy', src='src.dat', dst='copy.dat'}
+            e:tag{'file', command='move', src='copy.dat', dst='moved.dat'}
+            e:tag{'file', command='frobnicate', target='x'}
+            e:tag{'file', command='frobnicate', target='x'}
+            e:restoreFontCache('cache.bin')
+            e:restoreFontCache('cache.bin')
+        )LUA", "host helper tags"), "mouse/caption/debugprint/file/restoreFontCache tags run");
+        artc::SetLogSink({});
+        Check(!std::filesystem::exists(api_root / "delme.dat"), "file delete removes a save-directory file");
+        Check(!std::filesystem::exists(api_root / "copy.dat") &&
+                  std::filesystem::exists(api_root / "moved.dat"),
+              "file copy/move produce the destination and move removes the source");
+        std::vector<uint8_t> moved_bytes;
+        Check(artc::ReadSaveFile((api_root / "moved.dat").string(), moved_bytes) &&
+                  moved_bytes == std::vector<uint8_t>({6, 7, 8}),
+              "file copy/move preserve file contents");
+        Check(tags.DispatchTag("file", {{"command", "delete"},
+                                        {"target", "../" + outside.filename().string()}}) &&
+                  std::filesystem::exists(outside),
+              "file delete rejects a path traversal outside the save directory");
+        Check(std::filesystem::exists(outside), "outside file untouched by rejected delete");
+        int caption_a = 0, caption_b = 0, mouse_logs = 0, shown_logs = 0, hidden_logs = 0;
+        int filtered_logs = 0, file_unknown = 0, font_cache_logs = 0;
+        for (const auto &message : helper_logs) {
+            if (message == "caption: Window A") ++caption_a;
+            if (message == "caption: Window B") ++caption_b;
+            if (message == "mouse: hide/autohide state is tracked; host cursor visibility is not controlled") ++mouse_logs;
+            if (message == "[debugprint] shown") ++shown_logs;
+            if (message == "[debugprint] hidden") ++hidden_logs;
+            if (message == "[debugprint] filtered") ++filtered_logs;
+            if (message == "file: unsupported command: frobnicate") ++file_unknown;
+            if (message.rfind("restoreFontCache: requested cache.bin", 0) == 0) ++font_cache_logs;
+        }
+        Check(caption_a == 1 && caption_b == 1, "caption logs a changed title once and ignores an identical repeat");
+        Check(mouse_logs == 1, "mouse hide/autohide limitation is reported once");
+        Check(shown_logs == 1 && hidden_logs == 0 && filtered_logs == 0,
+              "debugprint obeys the [debug] mode/level gate (default mode emits nothing)");
+        Check(file_unknown == 1, "an unsupported file command WARNs once");
+        Check(font_cache_logs == 1, "restoreFontCache records each requested path once");
+        std::filesystem::remove(outside);
+        // ["/font"] is an alias of the existing font_close handler: the
+        // allfont message-tag view stops prepending the layer's font state.
+        {
+            artc::Compositor font_scene;
+            font_scene.Init(64, 64);
+            font_scene.SetPackManager(&fixture);
+            artc::LuaEngine font_engine;
+            Check(font_engine.Init(&fixture, ini, "android", 64, 64, &font_scene),
+                  "init /font alias engine");
+            Check(font_engine.DoString(R"LUA(
+                e:tag{'chgmsg', id='dlg'}
+                e:tag{'font', face='font.ttf', size='20', width='300'}
+                e:tag{'var', name='t.m1', system='get_message_tags', id='dlg', allfont='1'}
+                local before=tonumber(e:var('t.m1.size'))
+                e:tag{'/font'}
+                e:tag{'var', name='t.m2', system='get_message_tags', id='dlg', allfont='1'}
+                local after=tonumber(e:var('t.m2.size'))
+                assert(before==after+1, tostring(before)..' vs '..tostring(after))
+            )LUA", "/font alias"), "/font clears the current layer font state like font_close");
+            const auto font_revision = font_scene.Revision();
+            Check(font_engine.DoString("e:restoreFontCache('cache.bin'); e:restoreFontCache('cache.bin')",
+                                       "restoreFontCache with compositor"),
+                  "e:restoreFontCache is callable with a compositor");
+            Check(font_scene.Revision() != font_revision,
+                  "e:restoreFontCache invalidates the compositor font/glyph cache");
+            // Headless hosts have no rasterizer: width/line width are unset
+            // and height keeps the font-tag approximation for framework code
+            // such as uihelp_over's vertical centering.
+            Check(font_engine.DoString(R"LUA(
+                e:tag{'chgmsg', id='dlg'}
+                e:tag{'font', size='37', height='37'}
+                e:tag{'var', name='t.h', system='get_message_layer_height'}
+                e:tag{'var', name='t.w', system='get_message_layer_width'}
+                e:tag{'var', name='t.lw', system='get_message_layer_line_width'}
+                assert(tonumber(e:var('t.h'))==37, tostring(e:var('t.h')))
+                assert(tonumber(e:var('t.w'))==0, tostring(e:var('t.w')))
+                assert(tonumber(e:var('t.lw'))==0, tostring(e:var('t.lw')))
+            )LUA", "headless message metric fallback"),
+                  "headless metric queries fall back to the font-tag height and zero width/line width");
+        }
+        std::filesystem::remove_all(api_root);
     }
     Check(e3_private_pass,"Pass private nonloop fades exactly 20 frames once, without finishing globals or loops");
     std::cout << "audio channels and wait regressions passed\n";

@@ -14,6 +14,10 @@ public:
     void Update(double now_ms);
     void Stop();
     bool Active() const { return active_; }
+    // True once a non-loop playback reached its natural end. Stop()/replacement
+    // (including the skip-click path) never sets it; looping playback never
+    // finishes. Valid until the next Start() resets it.
+    bool Finished() const { return finished_; }
     bool Fullscreen() const { return fullscreen_; }
 private:
     void Present(const VideoDecoder::Frame& frame);
@@ -24,5 +28,6 @@ private:
     std::string layer_, audio_key_;
     double started_ms_=0, cycle_ms_=0, end_ms_=0, elapsed_ms_=0;
     bool active_=false, loop_=false, fullscreen_=false, next_valid_=false;
+    bool finished_=false;
 };
 } // namespace artc

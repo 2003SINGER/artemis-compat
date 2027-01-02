@@ -155,7 +155,7 @@ background/resume acceptance must be reported separately from fake-EGL tests.
 ## Backend selection
 
 `ARTC_GRAPHICS_BACKEND` accepts AUTO, HEADLESS, GLES or DESKTOP_GL.
-`ARTC_AUDIO_BACKEND` accepts AUTO, OPENSL, OHAUDIO, APPLE or NULL.
+`ARTC_AUDIO_BACKEND` accepts AUTO, OPENSL, OHAUDIO, APPLE, SDL or NULL.
 
 | Platform | AUTO graphics | AUTO audio |
 | --- | --- | --- |
@@ -175,6 +175,14 @@ selected explicitly on macOS (`ARTC_AUDIO_BACKEND=APPLE`) for regression; the
 macOS desktop core still defaults to NULL audio. Its behavior checks live in
 `apple_audio_regressions` (macOS, needs a default output device). The Cocoa host
 is macOS-only.
+
+The SDL2 backend (`ARTC_AUDIO_BACKEND=SDL`) targets Linux/desktop hosts. It
+opens one SDL audio device per logical voice and lets PulseAudio/PipeWire mix
+them; `sdl_audio_regressions` exercises the backend under SDL's dummy driver.
+AUTO still picks NULL on Linux so headless test hosts stay silent. A
+cross-build can instead supply `ARTC_AUDIO_SDL=1` and SDL2 include/link flags
+through an existing target (the X55 toolchain does this) without selecting the
+CMake option.
 
 If the parent already owns EGL/GLES (for example ANGLE), set `ARTC_GLES_TARGET`
 to an existing interface target that supplies both matching headers and libraries.
@@ -209,6 +217,54 @@ registry for legacy JNI hooks, not a concurrency or ownership API. Embedded host
 need not register themselves. The existing dialog callback is synchronous; an
 unset callback cancels the request. An asynchronous Flutter dialog requires a
 separate host/API change.
+
+## Host VFS and script API additions
+
+`PackManager::FileProvider` now aliases `HostVfs::Provider`; the old
+`openRead`/`list`/`read` callbacks keep their names and order. Optional
+`stat`, `readRange`, `write` and `deleteFile` callbacks were appended; all
+callbacks receive root-qualified candidate paths (`<root>/<normalized
+logical name>`), matching the legacy convention. A host that supplies only
+`openRead`/`list` continues to open packs and read packed entries.
+
+`PackManager` exposes `Read`, `ReadRange`, `Stat`, `List`, `Write` and
+`Delete` through a case-folded, path-safe namespace. Overlay roots (later
+wins) override packs (later wins), which override the loose directory beside
+the base pack. Directory indexes are built lazily; mixed-case loose and
+overlay files resolve on case-sensitive filesystems while origins retain the
+real spelling. Packs and overlays are always read-only. Loose writes/deletes
+target only the base loose root or a host write callback and reject absolute
+paths, traversal, directories and symlinks. Call `SetLooseWritable(false)`
+if the host does not permit base-directory writes. A standalone `HostVfs`
+can be used for other mounted roots; its provider/metadata operations are
+`Read`, `ReadRange`, `StatOf` (the nested `Stat` type shares the name),
+`List`, `Write`, `Delete`, `AddRoot`, `SetWritableRoot` and `Invalidate`.
+
+Host-facing script additions:
+
+- `e:setMasterVolume`, `e:setBgmVolume`, `e:setSeVolume`,
+  `e:setVoiceVolume` accept 0..1 (clamped; non-finite becomes silence). They
+  are independent of the framework's `s.*` variables and scale the effective
+  target gains of play/fade tags and currently playing channels; defaults are
+  1.0, so legacy tag values are unchanged.
+- `var system=get_sound_info` reports target values: BGM at the top level
+  (`playing`, `gain`, `pan`; absent BGM is `playing=0,gain=1000,pan=0`) plus
+  a sorted non-BGM pseudo-array (`<name>.N.id/playing/gain/pan`, `<name>.size`).
+  An explicit `id` queries one non-BGM channel and reports only
+  `<name>.playing=0` when absent.
+- `e:exit()` requests the same host exit path as `[exit]`.
+  `e:restoreFontCache(path)` invalidates the compositor's face/glyph cache
+  and any text layouts referencing it; the next `[font]` reloads.
+- `[autosave allow=1]` saves `__Autosave.dat` when the engine exits, and
+  also when the host calls `EngineContext::lua().NotifyBackground()` after
+  the session exists. `allow=2` saves on each input wait. The startup default
+  is 0 (disabled), matching the need not to create autosaves for frameworks
+  that never use the tag.
+- `setonvideofinish`/`delonvideofinish` register a per-layer or global
+  (`id` absent) handler; only natural non-loop completion dispatches it.
+  `[caption]` and `[mouse hide/autohide]` record state, but this build has no
+  host window-title or cursor-visibility callback; hosts needing those
+  effects must add one.
 
 ## Reproducible checks
 

@@ -17,11 +17,14 @@
 #include "render/shader_compat.h"
 #define STB_IMAGE_IMPLEMENTATION
 #include "render/stb_image.h"
-#include "render/stb_truetype.h"   // implementations live in glyph_atlas.cpp
 #endif
+// Declarations only: the stb_truetype implementation lives in glyph_atlas.cpp.
+// Needed by the common ClearFontFaces() (faces are cached on every build).
+#include "render/stb_truetype.h"
 
 #include <algorithm>
 #include <cmath>
+#include <cctype>
 #include <set>
 #include <cstdio>
 #include <limits>
@@ -38,6 +41,143 @@ bool InLayerTree(std::string_view root,std::string_view id) {
 bool ValidEmoteRegistration(const Layer& l) {
     return !l.effect.emote_owner.empty() && InLayerTree(l.effect.emote_owner,l.id);
 }
+
+// RRGGBB or AARRGGBB, with an optional '#' or 0x prefix (matching the core
+// reference, where the alpha byte is ignored by add/multiply).
+bool ParseEditColor(const std::string& value, uint8_t out[4]) {
+    size_t begin = 0, end = value.size();
+    while (begin < end && std::isspace(static_cast<unsigned char>(value[begin]))) ++begin;
+    while (end > begin && std::isspace(static_cast<unsigned char>(value[end - 1]))) --end;
+    std::string hex = value.substr(begin, end - begin);
+    if (!hex.empty() && hex[0] == '#') hex.erase(0, 1);
+    else if (hex.size() >= 2 && hex[0] == '0' && (hex[1] == 'x' || hex[1] == 'X'))
+        hex.erase(0, 2);
+    if (hex.size() != 6 && hex.size() != 8) return false;
+    uint32_t digits = 0;
+    for (const char ch : hex) {
+        int nibble;
+        if (ch >= '0' && ch <= '9') nibble = ch - '0';
+        else if (ch >= 'a' && ch <= 'f') nibble = ch - 'a' + 10;
+        else if (ch >= 'A' && ch <= 'F') nibble = ch - 'A' + 10;
+        else return false;
+        digits = (digits << 4) | static_cast<uint32_t>(nibble);
+    }
+    if (hex.size() == 6) {
+        out[0] = 255;
+        out[1] = static_cast<uint8_t>((digits >> 16) & 0xff);
+        out[2] = static_cast<uint8_t>((digits >> 8) & 0xff);
+        out[3] = static_cast<uint8_t>(digits & 0xff);
+    } else {
+        out[0] = static_cast<uint8_t>((digits >> 24) & 0xff);
+        out[1] = static_cast<uint8_t>((digits >> 16) & 0xff);
+        out[2] = static_cast<uint8_t>((digits >> 8) & 0xff);
+        out[3] = static_cast<uint8_t>(digits & 0xff);
+    }
+    return true;
+}
+
+uint8_t EditLuminance(uint8_t r, uint8_t g, uint8_t b) {
+    const float value = 0.299f * r + 0.587f * g + 0.114f * b;
+    return static_cast<uint8_t>(std::lround(std::min(255.0f, value)));
+}
+}
+
+bool CompositeLayerMask(std::vector<uint8_t>& image, int width, int height,
+                        const std::vector<uint8_t>& mask, int mask_width,
+                        int mask_height) {
+    if (width <= 0 || height <= 0 || mask_width != width || mask_height != height)
+        return false;
+    const size_t count = static_cast<size_t>(width) * static_cast<size_t>(height);
+    if (image.size() < count * 4 || mask.size() < count * 4) return false;
+    for (size_t i = 0; i < count; ++i) {
+        const uint16_t alpha = image[i * 4 + 3];
+        // Core reference: mask white = opaque, sampled from the red channel
+        // (grayscale masks carry the same value in RGB); multiply into alpha.
+        image[i * 4 + 3] = static_cast<uint8_t>((alpha * mask[i * 4]) / 255u);
+    }
+    return true;
+}
+
+bool ApplyLayerEdit(std::vector<uint8_t>& pixels, int width, int height,
+                    const std::string& mode, const std::string& color,
+                    const std::vector<uint8_t>& overlay, int overlay_width,
+                    int overlay_height, int left, int top) {
+    if (width <= 0 || height <= 0) return false;
+    const size_t count = static_cast<size_t>(width) * static_cast<size_t>(height);
+    if (pixels.size() < count * 4) return false;
+    if (mode == "negative") {
+        for (size_t i = 0; i < count; ++i) {
+            pixels[i * 4 + 0] = static_cast<uint8_t>(255 - pixels[i * 4 + 0]);
+            pixels[i * 4 + 1] = static_cast<uint8_t>(255 - pixels[i * 4 + 1]);
+            pixels[i * 4 + 2] = static_cast<uint8_t>(255 - pixels[i * 4 + 2]);
+        }
+    } else if (mode == "gray") {
+        for (size_t i = 0; i < count; ++i) {
+            const uint8_t g = EditLuminance(pixels[i * 4 + 0], pixels[i * 4 + 1],
+                                            pixels[i * 4 + 2]);
+            pixels[i * 4 + 0] = pixels[i * 4 + 1] = pixels[i * 4 + 2] = g;
+        }
+    } else if (mode == "sepia") {
+        // Core reference sepia matrix; channels saturate at 255.
+        for (size_t i = 0; i < count; ++i) {
+            const float r = pixels[i * 4 + 0];
+            const float g = pixels[i * 4 + 1];
+            const float b = pixels[i * 4 + 2];
+            pixels[i * 4 + 0] = static_cast<uint8_t>(
+                std::min(255.0f, 0.393f * r + 0.769f * g + 0.189f * b));
+            pixels[i * 4 + 1] = static_cast<uint8_t>(
+                std::min(255.0f, 0.349f * r + 0.686f * g + 0.168f * b));
+            pixels[i * 4 + 2] = static_cast<uint8_t>(
+                std::min(255.0f, 0.272f * r + 0.534f * g + 0.131f * b));
+        }
+    } else if (mode == "add" || mode == "multiply") {
+        uint8_t hex[4] = {255, mode == "add" ? uint8_t(0) : uint8_t(255),
+                          mode == "add" ? uint8_t(0) : uint8_t(255),
+                          mode == "add" ? uint8_t(0) : uint8_t(255)};
+        if (!color.empty()) ParseEditColor(color, hex);   // invalid -> neutral default
+        for (size_t i = 0; i < count; ++i) {
+            for (int c = 0; c < 3; ++c) {
+                const uint32_t value = pixels[i * 4 + c];
+                const uint32_t tint = hex[c + 1];
+                pixels[i * 4 + c] = static_cast<uint8_t>(
+                    mode == "add" ? std::min<uint32_t>(255, value + tint)
+                                  : (value * tint) / 255);
+            }
+        }
+    } else if (mode == "blend") {
+        if (overlay_width <= 0 || overlay_height <= 0) return false;
+        const size_t overlay_count =
+            static_cast<size_t>(overlay_width) * static_cast<size_t>(overlay_height);
+        if (overlay.size() < overlay_count * 4) return false;
+        for (int oy = 0; oy < overlay_height; ++oy) {
+            const int64_t dy = static_cast<int64_t>(top) + oy;
+            if (dy < 0 || dy >= height) continue;
+            for (int ox = 0; ox < overlay_width; ++ox) {
+                const int64_t dx = static_cast<int64_t>(left) + ox;
+                if (dx < 0 || dx >= width) continue;
+                const size_t si = (static_cast<size_t>(oy) * overlay_width + ox) * 4;
+                const size_t di =
+                    (static_cast<size_t>(dy) * width + static_cast<size_t>(dx)) * 4;
+                const float sa = overlay[si + 3] / 255.0f;
+                const float da = pixels[di + 3] / 255.0f;
+                const float out_a = sa + da * (1.0f - sa);
+                for (int c = 0; c < 3; ++c) {
+                    const float sc = overlay[si + c];
+                    const float dc = pixels[di + c];
+                    const float out = out_a > 0.0f
+                        ? (sc * sa + dc * da * (1.0f - sa)) / out_a
+                        : 0.0f;
+                    pixels[di + c] = static_cast<uint8_t>(
+                        std::lround(std::min(255.0f, out)));
+                }
+                pixels[di + 3] = static_cast<uint8_t>(
+                    std::lround(std::min(255.0f, out_a * 255.0f)));
+            }
+        }
+    } else {
+        return false;
+    }
+    return true;
 }
 
 bool Compositor::LoadShader(const std::string& id,const std::string& file) {
@@ -1098,6 +1238,7 @@ Compositor::LayerInfo Compositor::GetLayerInfo(const std::string &id) const {
         info.width = l.w;
         info.height = l.h;
         info.draggable = l.draggable;
+        info.visible = l.visible;
         info.has_dragarea = l.has_dragarea;
         info.drag_l = l.drag_l;
         info.drag_t = l.drag_t;
@@ -1125,16 +1266,121 @@ void Compositor::DumpRects() {
     }
 }
 
+// ---- font face candidates (pure; shared by LoadFont and headless tests) ----
+std::vector<std::string> FontFallbackCandidates(const std::string &file) {
+    // Extension = after the last '.' that follows the last path separator, so
+    // dotted directory names ("dir.v2/Foo_Medium.otf") are not mistaken for
+    // extensions.
+    const size_t sep = file.find_last_of("/\\");
+    const size_t dot = file.find_last_of('.');
+    const bool has_ext = dot != std::string::npos &&
+                         (sep == std::string::npos || dot > sep);
+    const std::string stem = has_ext ? file.substr(0, dot) : file;
+    const std::string ext = has_ext ? file.substr(dot) : std::string();
+    std::string lower = stem;
+    std::transform(lower.begin(), lower.end(), lower.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    for (const char separator : {'-', '_'}) {
+        const std::string suffix = std::string(1, separator) + "medium";
+        if (lower.size() >= suffix.size() &&
+            lower.compare(lower.size() - suffix.size(), suffix.size(), suffix) == 0) {
+            // Keep the requested family casing, directory, separator and
+            // extension; only the weight suffix changes.
+            const std::string family = stem.substr(0, stem.size() - suffix.size());
+            return {family + separator + "regular" + ext,
+                    family + separator + "bold" + ext};
+        }
+    }
+    return {};
+}
+
+std::vector<std::string> FontLoadCandidates(const std::string &file) {
+    std::vector<std::string> candidates;
+    candidates.push_back(file);
+    for (const std::string &fallback : FontFallbackCandidates(file))
+        candidates.push_back(fallback);
+    return candidates;
+}
+
+std::string ResolveFontFacePath(
+    const std::string &file,
+    const std::function<bool(const std::string &)> &exists) {
+    for (const std::string &candidate : FontLoadCandidates(file))
+        if (!exists || exists(candidate)) return candidate;
+    return std::string();
+}
+
+bool Compositor::TextMetricsForLayer(const std::string &id, TextMetrics *out) const {
+    if (out) *out = TextMetrics{};
+    if (!out || id.empty()) return false;
+    for (const Layer &l : layers_) {
+        if (l.id != id) continue;
+        // Real layout only: a layer whose text was never laid out (image
+        // layer, cleared text, host mock) reports invalid so the caller can
+        // use its font-tag height fallback.
+        if (!l.text_laid_out || l.text.empty() || l.tex_w <= 0 || l.tex_h <= 0)
+            return false;
+        out->width = static_cast<float>(l.tex_w);
+        out->height = static_cast<float>(l.tex_h);
+        out->line_width = l.text_line_width;
+        out->valid = true;
+        return true;
+    }
+    return false;
+}
+
+void Compositor::ClearFontFaces() {
+    for (auto &entry : font_faces_)
+        delete static_cast<stbtt_fontinfo *>(entry.second.info);
+    font_faces_.clear();
+    font_resolved_.clear();
+    // face ids stay monotonic for the lifetime of the compositor: a face
+    // rebuilt after InvalidateFontCache never reuses an old atlas identity.
+    font_face_id_ = 0;
+    font_info_ = nullptr;
+    font_path_.clear();
+    font_ready_ = false;
+}
+
+void Compositor::InvalidateFontCache() {
+    // Glyph quads hold atlas page handles and cell UVs that are about to
+    // disappear; drop the cached layouts first so no layer keeps a stale
+    // texture name or cell coordinate (same contract as atlas eviction).
+    for (auto &l : layers_) {
+        if (l.glyphs.empty() && l.text.empty() && !l.text_laid_out) continue;
+        l.glyphs.clear();
+        l.text.clear();
+        l.text_line_width = 0;
+        l.text_laid_out = false;
+        l.text_pen_x = l.text_pen_y = 0;
+    }
+#if defined(ARTC_HAS_GLES)
+    // Empty page tables mean no GL calls, so this is safe before Init or
+    // without a current context; with a context it deletes the page textures.
+    DropGlyphGl();
+#else
+    glyph_atlas_.Invalidate();
+    glyph_page_textures_.clear();
+    glyph_page_uploaded_.clear();
+#endif
+    ClearFontFaces();
+    ++revision_;
+}
+
 #if defined(ARTC_HAS_GLES)
 
 namespace {
 const char *kVs = R"(attribute vec2 a_pos;
 attribute vec2 a_uv;
 attribute float a_opacity;
+attribute vec3 a_fill;
+attribute vec3 a_outline;
 uniform vec2 u_screen;
 uniform float u_top_down;
 varying vec2 v_uv;
 varying float v_opacity;
+varying vec3 v_fill;
+varying vec3 v_outline;
 void main() {
     vec2 clip = vec2(a_pos.x / u_screen.x * 2.0 - 1.0,
                      1.0 - a_pos.y / u_screen.y * 2.0);
@@ -1142,16 +1388,36 @@ void main() {
     gl_Position = vec4(clip, 0.0, 1.0);
     v_uv = a_uv;
     v_opacity = a_opacity;
+    v_fill = a_fill;
+    v_outline = a_outline;
 })";
 
 const char *kFs = R"(precision mediump float;
 varying vec2 v_uv;
 varying float v_opacity;
+varying vec3 v_fill;
+varying vec3 v_outline;
 uniform sampler2D u_tex;
 uniform float u_alpha;
+uniform float u_use_coverage;
 void main() {
     vec4 c = texture2D(u_tex, v_uv);
-    gl_FragColor = vec4(c.rgb, c.a * u_alpha * v_opacity);
+    vec3 rgb = c.rgb;
+    float alpha = c.a;
+    if (u_use_coverage > 0.5) {
+        // Glyph-atlas pages store coverage, not color: R = fill coverage,
+        // G = outline/edge coverage, A = fill + edge (== R + G). Rebuild
+        // the straight-alpha color from the per-glyph fill/outline colors;
+        // alpha and blending stay exactly as for an ordinary texture quad.
+        float fill = c.r;
+        float edge = c.g;
+        float sum = fill + edge;
+        rgb = sum > 0.0001
+            ? (v_fill * fill + v_outline * edge) / max(c.a, 0.0001)
+            : vec3(0.0);
+        alpha = c.a;
+    }
+    gl_FragColor = vec4(rgb, alpha * u_alpha * v_opacity);
 })";
 
 // KrKr2-Next: [trans] overlay — the previous frame fades out over the new
@@ -1199,16 +1465,21 @@ bool Compositor::InitGl() {
     glBindAttribLocation(prog_.program,0,"a_pos");
     glBindAttribLocation(prog_.program,1,"a_uv");
     glBindAttribLocation(prog_.program,2,"a_opacity");
+    glBindAttribLocation(prog_.program,3,"a_fill");
+    glBindAttribLocation(prog_.program,4,"a_outline");
     glLinkProgram(prog_.program);
     glDeleteShader(vs);
     glDeleteShader(fs);
     prog_.a_pos = glGetAttribLocation(prog_.program, "a_pos");
     prog_.a_uv = glGetAttribLocation(prog_.program, "a_uv");
     prog_.a_opacity = glGetAttribLocation(prog_.program, "a_opacity");
+    prog_.a_fill = glGetAttribLocation(prog_.program, "a_fill");
+    prog_.a_outline = glGetAttribLocation(prog_.program, "a_outline");
     prog_.u_screen = glGetUniformLocation(prog_.program, "u_screen");
     prog_.u_top_down = glGetUniformLocation(prog_.program,"u_top_down");
     prog_.u_tex = glGetUniformLocation(prog_.program, "u_tex");
     prog_.u_alpha = glGetUniformLocation(prog_.program, "u_alpha");
+    prog_.u_use_coverage = glGetUniformLocation(prog_.program, "u_use_coverage");
 
     tprog_.program = glCreateProgram();
     uint32_t tvs = CompileShader(GL_VERTEX_SHADER, kVs);
@@ -1358,54 +1629,137 @@ void Compositor::DropGlyphGl() {
     glyph_atlas_.Invalidate();
 }
 
-bool Compositor::LoadImage(const std::string &id, const std::string &file) {
-    ++revision_;
-    if (!gl_ready_ || !packs_) return false;
-    // Scripts usually omit extensions (:bg/black); the real engine matches
-    // packed assets by trying the common image extensions.
+// Scripts usually omit extensions (:bg/black); the real engine matches packed
+// assets by trying the common image extensions. The same lookup serves base
+// images, [lyc mask=] masks and [lyedit] blend overlays.
+bool Compositor::DecodeImageFile(const std::string &file, int &w, int &h,
+                                 std::vector<uint8_t> &rgba) {
     static const char *kExtensions[] = {"", ".png", ".jpg", ".jpeg"};
     std::vector<uint8_t> bytes;
     std::string resolved;
     for (const char *ext : kExtensions) {
         resolved = file + ext;
-        if (packs_->Read(resolved, bytes) || ReadSaveFile(SavePath(save_directory_,resolved),bytes)) break;
+        if (packs_->Read(resolved, bytes) ||
+            ReadSaveFile(SavePath(save_directory_, resolved), bytes)) break;
     }
     if (bytes.empty()) {
         Log(kLogWarn, "lyc: image not found: " + file);
         return false;
     }
-    int w, h, channels;
-    uint8_t *pixels = stbi_load_from_memory(bytes.data(), (int)bytes.size(), &w, &h, &channels, 4);
+    int channels = 0;
+    uint8_t *pixels = stbi_load_from_memory(bytes.data(), (int)bytes.size(),
+                                            &w, &h, &channels, 4);
     if (!pixels) {
         Log(kLogWarn, "lyc: decode failed: " + file);
         return false;
     }
-    uint32_t tex = CreateTexture(pixels, w, h);
+    rgba.assign(pixels, pixels + static_cast<size_t>(w) * h * 4);
     stbi_image_free(pixels);
+    return true;
+}
+
+bool Compositor::RebuildLayerImage(uint32_t index) {
+    if (!gl_ready_ || index >= layers_.size()) return false;
+    Layer &l = layers_[index];
+    if (l.source_file.empty()) return false;   // pure group / pixel-only layer
+    uint32_t tex = 0;
+    int w = 0, h = 0;
+    if (!l.edit_pixels.empty() && l.edit_w > 0 && l.edit_h > 0) {
+        // A lyedit result is final: like the core reference, it takes
+        // precedence over [lyc mask=] and is re-uploaded as-is.
+        w = l.edit_w; h = l.edit_h;
+        tex = CreateTexture(l.edit_pixels.data(), w, h);
+    } else {
+        std::vector<uint8_t> pixels;
+        if (!DecodeImageFile(l.source_file, w, h, pixels)) return false;
+        if (!l.mask_file.empty()) {
+            int mw = 0, mh = 0;
+            std::vector<uint8_t> mask_pixels;
+            if (!DecodeImageFile(l.mask_file, mw, mh, mask_pixels)) {
+                Log(kLogWarn, "lyc: mask unavailable, using base image for " +
+                                  l.id + ": " + l.mask_file);
+            } else if (!CompositeLayerMask(pixels, w, h, mask_pixels, mw, mh)) {
+                Log(kLogWarn, "lyc: mask size differs from image, ignoring mask for " +
+                                  l.id + ": " + l.mask_file);
+            }
+        }
+        tex = CreateTexture(pixels.data(), w, h);
+    }
+    if (!tex) {
+        Log(kLogWarn, "lyc: texture upload failed while rebuilding layer: " + l.id);
+        return false;
+    }
+    if (l.texture) glDeleteTextures(1, &l.texture);
+    l.texture = tex;
+    l.tex_w = w; l.tex_h = h;
+    return true;
+}
+
+bool Compositor::LoadImage(const std::string &id, const std::string &file,
+                           const std::string &mask) {
+    ++revision_;
+    if (!gl_ready_ || !packs_) return false;
+    uint32_t existing = kNoLayer;
+    for (size_t i = 0; i < layers_.size(); ++i)
+        if (layers_[i].id == id) { existing = static_cast<uint32_t>(i); break; }
+    // The mask is a layer property: a file replacement keeps the previous
+    // mask. A layer with an active shader treats `mask` as a shader binding
+    // (layer reference), exactly like the core reference's lyc routing.
+    std::string effective_mask =
+        existing != kNoLayer ? layers_[existing].mask_file : std::string();
+    if (!mask.empty() &&
+        (existing == kNoLayer || layers_[existing].effect.shader.empty()))
+        effective_mask = mask;
+
+    int w = 0, h = 0;
+    std::vector<uint8_t> pixels;
+    if (!DecodeImageFile(file, w, h, pixels)) return false;
+    // [lyc mask=] — compose the grayscale mask into alpha at load time.
+    if (!effective_mask.empty()) {
+        int mw = 0, mh = 0;
+        std::vector<uint8_t> mask_pixels;
+        if (!DecodeImageFile(effective_mask, mw, mh, mask_pixels)) {
+            Log(kLogWarn, "lyc: mask unavailable, using base image for " +
+                              id + ": " + effective_mask);
+        } else if (!CompositeLayerMask(pixels, w, h, mask_pixels, mw, mh)) {
+            Log(kLogWarn, "lyc: mask size differs from image, ignoring mask for " +
+                              id + ": " + effective_mask);
+        }
+    }
+    uint32_t tex = CreateTexture(pixels.data(), w, h);
 
     // replace or create layer
-    for (auto &l : layers_) {
-        if (l.id == id) {
-            if (l.texture) glDeleteTextures(1, &l.texture);
-            l.texture = tex;
-            l.tex_w = w; l.tex_h = h;
-            l.content_x = l.content_y = 0;
-            l.glyphs.clear(); l.text.clear();
-            l.source_file = file;
-            // A replacement is a new image surface. Face differences often
-            // have different bounding boxes; retaining the previous surface's
-            // size stretches the new eyes/mouth away from their scripted origin.
-            // Keep the layer transform, but reset image-local geometry. A lyprop
-            // following lyc can apply a new sprite-sheet crop/display size.
-            l.w = (float)w; l.h = (float)h;
-            l.u0 = l.v0 = 0; l.u1 = l.v1 = 1;
-            Log(kLogDebug, "lyc: replaced " + id);
-            return true;
-        }
+    if (existing != kNoLayer) {
+        Layer &l = layers_[existing];
+        if (l.texture) glDeleteTextures(1, &l.texture);
+        l.texture = tex;
+        l.tex_w = w; l.tex_h = h;
+        l.content_x = l.content_y = 0;
+        l.glyphs.clear(); l.text.clear();
+        l.source_file = file;
+        l.mask_file = effective_mask;
+        // Keep the mask in lyprop-visible parameters for ARCV capture; never
+        // replace a shader layer's layer-reference binding.
+        if (!effective_mask.empty() && l.effect.shader.empty())
+            l.effect.parameters["mask"] = effective_mask;
+        // A new base image invalidates the previous lyedit result (the core's
+        // override is keyed by the base file name).
+        l.edit_pixels.clear(); l.edit_w = l.edit_h = 0; l.edit_steps.clear();
+        // A replacement is a new image surface. Face differences often
+        // have different bounding boxes; retaining the previous surface's
+        // size stretches the new eyes/mouth away from their scripted origin.
+        // Keep the layer transform, but reset image-local geometry. A lyprop
+        // following lyc can apply a new sprite-sheet crop/display size.
+        l.w = (float)w; l.h = (float)h;
+        l.u0 = l.v0 = 0; l.u1 = l.v1 = 1;
+        Log(kLogDebug, "lyc: replaced " + id);
+        return true;
     }
     Layer l;
     l.id = id;
     l.source_file = file;
+    l.mask_file = effective_mask;
+    if (!effective_mask.empty()) l.effect.parameters["mask"] = effective_mask;
     l.texture = tex;
     l.tex_w = w; l.tex_h = h;
     l.w = (float)w; l.h = (float)h;
@@ -1413,6 +1767,77 @@ bool Compositor::LoadImage(const std::string &id, const std::string &file) {
     InvalidateLayerIndex();
     layers_.push_back(l);
     Log(kLogDebug, "lyc: added " + id + " " + std::to_string(w) + "x" + std::to_string(h));
+    return true;
+}
+
+bool Compositor::EditLayerPixels(const std::string &id, const std::string &mode,
+                                 const std::string &color, const std::string &file,
+                                 int left, int top) {
+    if (!gl_ready_) {
+        Log(kLogWarn, "[lyedit] GL context unavailable; ignoring " + mode + " for " + id);
+        return false;
+    }
+    uint32_t index = kNoLayer;
+    for (size_t i = 0; i < layers_.size(); ++i)
+        if (layers_[i].id == id) { index = static_cast<uint32_t>(i); break; }
+    if (index == kNoLayer) {
+        Log(kLogWarn, "[lyedit] unknown layer: " + id);
+        return false;
+    }
+    Layer &l = layers_[index];
+    if (l.source_file.empty()) {
+        Log(kLogWarn, "[lyedit] layer has no loaded image: " + id);
+        return false;
+    }
+    // blend overlays come from the raw file (a lyedit result on the overlay
+    // layer does not leak into this layer, matching the core's pixels_of).
+    std::vector<uint8_t> overlay;
+    int ow = 0, oh = 0;
+    if (mode == "blend") {
+        if (file.empty()) {
+            Log(kLogWarn, "[lyedit] blend requires file for layer: " + id);
+            return false;
+        }
+        if (!DecodeImageFile(file, ow, oh, overlay)) {
+            Log(kLogWarn, "[lyedit] blend overlay unavailable for " + id + ": " + file);
+            return false;
+        }
+    }
+    const bool had_edit = !l.edit_pixels.empty();
+    if (!had_edit) {
+        int w = 0, h = 0;
+        std::vector<uint8_t> pixels;
+        if (!DecodeImageFile(l.source_file, w, h, pixels)) {
+            Log(kLogWarn, "[lyedit] cannot read base image for " + id + ": " + l.source_file);
+            return false;
+        }
+        l.edit_pixels = std::move(pixels);
+        l.edit_w = w; l.edit_h = h;
+    }
+    if (!ApplyLayerEdit(l.edit_pixels, l.edit_w, l.edit_h, mode, color,
+                        overlay, ow, oh, left, top)) {
+        Log(kLogWarn, "[lyedit] unsupported mode or invalid source pixels for " +
+                          id + ": " + mode);
+        if (!had_edit) {
+            l.edit_pixels.clear(); l.edit_w = l.edit_h = 0;
+        }
+        return false;
+    }
+    const uint32_t tex = CreateTexture(l.edit_pixels.data(), l.edit_w, l.edit_h);
+    if (!tex) {
+        Log(kLogWarn, "[lyedit] texture upload failed for " + id);
+        if (!had_edit) {
+            l.edit_pixels.clear(); l.edit_w = l.edit_h = 0;
+        }
+        return false;
+    }
+    if (l.texture) glDeleteTextures(1, &l.texture);
+    l.texture = tex;
+    l.tex_w = l.edit_w; l.tex_h = l.edit_h;
+    l.edit_steps.push_back({mode, color, file, left, top});
+    ++revision_;
+    Log(kLogDebug, "[lyedit] " + id + " " + mode + " -> " +
+                       std::to_string(l.edit_w) + "x" + std::to_string(l.edit_h));
     return true;
 }
 
@@ -1434,27 +1859,88 @@ void Compositor::LoadMask(const std::string& file) {
 bool Compositor::LoadFont(const std::string &file) {
     if (!gl_ready_ || !packs_) return false;
     if (font_ready_ && file == font_path_) return true;
-    std::vector<uint8_t> data;
-    if (!packs_->Read(file, data)) {
-        Log(kLogWarn, "font not found in packs: " + file);
-        return false;
+    // A previous request already resolved this face (possibly to a fallback
+    // alias): switch to the cached face directly, without probing the pack.
+    const auto known = font_resolved_.find(file);
+    if (known != font_resolved_.end()) {
+        const auto cached = font_faces_.find(known->second);
+        if (cached != font_faces_.end()) {
+            font_path_ = known->second;
+            font_info_ = cached->second.info;
+            font_face_id_ = cached->second.id;
+            font_ready_ = true;
+            return true;
+        }
     }
-    auto *info = new stbtt_fontinfo;
-    const int offset = stbtt_GetFontOffsetForIndex(data.data(), 0);
-    if (offset < 0 || !stbtt_InitFont(info, data.data(), offset)) {
-        Log(kLogError, "font init failed: " + file);
-        delete info;
-        return false;
+    // Probe the requested face first, then the -medium/_medium fallback family
+    // (regular, bold). The first candidate that is already cached or loads
+    // cleanly wins; a failed load never disturbs the active face. Cached
+    // faces keep their atlas cells: switching faces only changes the active
+    // id, which is part of the GlyphAtlas key (face dimension), so no
+    // DropGlyphGl() here — only GL loss / atlas eviction drops pages.
+    std::string tried;
+    for (const std::string &candidate : FontLoadCandidates(file)) {
+        auto cached = font_faces_.find(candidate);
+        if (cached != font_faces_.end()) {
+            font_path_ = candidate;
+            font_info_ = cached->second.info;
+            font_face_id_ = cached->second.id;
+            font_ready_ = true;
+            font_resolved_[file] = candidate;
+            if (candidate != file)
+                Log(kLogInfo, "font fallback: " + file + " -> " + candidate + " (cached)");
+            return true;
+        }
+        std::vector<uint8_t> data;
+        if (!packs_->Read(candidate, data)) {
+            if (!tried.empty()) tried += ", ";
+            tried += candidate;
+            continue;
+        }
+        auto *info = new stbtt_fontinfo;
+        const int offset = stbtt_GetFontOffsetForIndex(data.data(), 0);
+        if (offset < 0 || !stbtt_InitFont(info, data.data(), offset)) {
+            Log(kLogWarn, "font init failed: " + candidate);
+            delete info;
+            if (!tried.empty()) tried += ", ";
+            tried += candidate;
+            continue;
+        }
+        FontFace face;
+        face.id = ++font_face_id_sequence_;
+        face.data = std::move(data);
+        face.info = info;
+        auto inserted = font_faces_.emplace(candidate, std::move(face));
+        // stbtt_fontinfo holds pointers into the face bytes; (re)initialize
+        // against the final stored buffer so a map/vector move cannot stale
+        // them (vector move normally steals the buffer, but be explicit).
+        auto &stored = inserted.first->second;
+        auto *stored_info = static_cast<stbtt_fontinfo *>(stored.info);
+        const int stored_offset = stbtt_GetFontOffsetForIndex(stored.data.data(), 0);
+        if (stored_offset < 0 ||
+            !stbtt_InitFont(stored_info, stored.data.data(), stored_offset)) {
+            Log(kLogWarn, "font init failed: " + candidate);
+            delete stored_info;
+            font_faces_.erase(inserted.first);
+            if (!tried.empty()) tried += ", ";
+            tried += candidate;
+            continue;
+        }
+        font_path_ = candidate;
+        font_info_ = stored.info;
+        font_face_id_ = stored.id;
+        font_ready_ = true;
+        font_resolved_[file] = candidate;
+        if (candidate != file)
+            Log(kLogInfo, "font fallback: " + file + " -> " + candidate + " (" +
+                              std::to_string(stored.data.size()) + " B)");
+        Log(kLogInfo, "font loaded: " + candidate + " (" +
+                          std::to_string(stored.data.size()) + " B)");
+        return true;
     }
-    delete static_cast<stbtt_fontinfo *>(font_info_);
-    font_data_ = std::move(data);
-    font_path_ = file;
-    font_info_ = info;
-    font_ready_ = true;
-    // Glyph indices belong to the previous face — cached cells are stale.
-    DropGlyphGl();
-    Log(kLogInfo, "font loaded: " + file + " (" + std::to_string(font_data_.size()) + " B)");
-    return true;
+    Log(kLogWarn, "font load failed: " + file +
+                      (tried.empty() ? std::string() : " (tried: " + tried + ")"));
+    return false;
 }
 
 bool Compositor::SetPixels(const std::string& id, const uint8_t* rgba, int width, int height) {
@@ -1472,7 +1958,11 @@ bool Compositor::SetPixels(const std::string& id, const uint8_t* rgba, int width
         }
         l.tex_w=width; l.tex_h=height;
         l.source_file.clear();
-        l.glyphs.clear(); l.text.clear(); l.content_x=l.content_y=0;
+        // A direct pixel surface replaces any previous lyedit result; the
+        // base-image edit state must not resurface on a later rebuild.
+        l.edit_pixels.clear(); l.edit_w=l.edit_h=0; l.edit_steps.clear();
+        l.glyphs.clear(); l.text.clear(); l.text_line_width=0; l.text_laid_out=false;
+        l.content_x=l.content_y=0;
         l.u0=l.v0=0; l.u1=l.v1=1;
         return l.texture!=0;
     }
@@ -1484,9 +1974,12 @@ bool Compositor::SetText(const std::string &id, const std::string &text,
                          const std::map<std::string, std::string>& style,
                          const std::vector<TextRuby>& ruby) {
     ++revision_;
+    ++text_serial_;
     if (text.empty()) {
         for (auto& l : layers_) if (l.id == id) {
             l.glyphs.clear(); l.text.clear();
+            l.text_line_width = 0;
+            l.text_laid_out = false;
             l.text_size = 0; l.text_color = 0; l.text_wrap_width = 0;
             l.text_style.clear(); l.text_ruby.clear();
             l.text_pen_x = l.text_pen_y = 0;
@@ -1714,6 +2207,9 @@ bool Compositor::SetText(const std::string &id, const std::string &text,
     }
     const int tex_h = bottom;
     if (tex_h <= 0 || tex_h > 4096) return false;
+    // Last laid-out line width including the same outline*2 padding that
+    // tex_w carries, so a single unwrapped line reports line_width == width.
+    const float last_line_width = static_cast<float>(line_w.back() + 2 * outline);
 
     // [glyph homing=1] — where the next character would go: the end of the
     // final line, including that line's alignment shift (matching the glyph
@@ -1731,6 +2227,9 @@ bool Compositor::SetText(const std::string &id, const std::string &text,
     // rasterization, CPU compositing and the GPU upload entirely.
     std::vector<TextGlyph> positioned;
     std::vector<const GlyphAtlas::Entry *> cells;
+    // Glyph cells are color-free; the face id takes part in the atlas key so
+    // cached cells for other faces stay valid when LoadFont switches face.
+    const int face_id = font_face_id_;
     for (int attempt = 0;; ++attempt) {
         bool evicted = false;
         positioned.clear();
@@ -1739,13 +2238,14 @@ bool Compositor::SetText(const std::string &id, const std::string &text,
             if (lx[k] < 0) continue;
             const float gs = k < base_count ? scale : ruby_scale;
             const auto *cell = glyph_atlas_.Lookup(
-                info, {glyphs[k], gs, outline, color, outline_color});
+                info, {glyphs[k], gs, outline, color, outline_color, face_id});
             if (!cell) return false; // degenerate cell (legacy failure)
             if (glyph_atlas_.WasReset()) { evicted = true; break; }
             const int free_width=tex_w-2*outline-line_w[ly[k]];
             const int shift=align=="center" ? free_width/2 : (align=="right" ? free_width : 0);
             TextGlyph g;
             g.order=k;
+            g.fill_color=color; g.outline_color=outline_color;
             for(const auto& r:ruby_groups) if(k>=r.glyph_first && k<r.glyph_last) g.order=r.first;
             const float glyph_baseline=k<base_count ? baseline : outline+number("spacetop",0)+ascent*ruby_scale;
             g.x=lx[k]+cell->xoff+shift;
@@ -1765,7 +2265,10 @@ bool Compositor::SetText(const std::string &id, const std::string &text,
             glyph_atlas_.ClearReset();
             return false;
         }
-        for (auto &l : layers_) { l.glyphs.clear(); l.text.clear(); }
+        for (auto &l : layers_) {
+            l.glyphs.clear(); l.text.clear();
+            l.text_line_width = 0; l.text_laid_out = false;
+        }
         DropGlyphGl();
         glyph_atlas_.ClearReset();
     }
@@ -1790,6 +2293,8 @@ bool Compositor::SetText(const std::string &id, const std::string &text,
             l.content_y = number("top", 0);
             l.text_pen_x = pen_x;
             l.text_pen_y = pen_y;
+            l.text_line_width = last_line_width;
+            l.text_laid_out = true;
             save_style(l);
             Log(kLogInfo, "SetText: replaced " + id + " " +
                               std::to_string(tex_w) + "x" + std::to_string(tex_h) +
@@ -1807,6 +2312,8 @@ bool Compositor::SetText(const std::string &id, const std::string &text,
     l.content_y = number("top", 0);
     l.text_pen_x = pen_x;
     l.text_pen_y = pen_y;
+    l.text_line_width = last_line_width;
+    l.text_laid_out = true;
     save_style(l);
     l.z = 100; // above scene layers
     InvalidateLayerIndex();
@@ -1822,6 +2329,13 @@ void Compositor::SetProps(const std::string &id,
     if(auto mask=attrs.find("intermediate_render_mask");mask!=attrs.end())LoadMask(mask->second);
     for (auto &l : layers_) {
         if (l.id != id) continue;
+        // `mask` on an image layer is [lyc mask=] (a grayscale image path).
+        // On shader layers the same key is a shader binding (layer reference):
+        // never treat it as an image mask, matching the core's lyc routing.
+        const bool shader_active = !l.effect.shader.empty() ||
+            (attrs.count("shader") && !attrs.at("shader").empty());
+        const auto mask_attr = attrs.find("mask");
+        const bool image_mask = mask_attr != attrs.end() && !shader_active;
         l.effect.Set(attrs);
         if(attrs.count("rotate") || attrs.count("xscale") || attrs.count("yscale") ||
            attrs.count("zoom") || attrs.count("reversex") || attrs.count("reversey"))l.affine=false;
@@ -1867,6 +2381,12 @@ void Compositor::SetProps(const std::string &id,
             }
         }
         l.z = 0;   // leading id number is the authoritative z
+        if (image_mask && mask_attr->second != l.mask_file) {
+            l.mask_file = mask_attr->second;
+            // Rebuild only when the mask really changed; unrelated lyprop
+            // writes must not re-read the base image or undo a lyedit result.
+            RebuildLayerImage(static_cast<uint32_t>(&l - layers_.data()));
+        }
         return;
     }
     // lyprop may target a pure group layer never created by lyc — materialize
@@ -1924,11 +2444,7 @@ void Compositor::ReleaseGl() {
 
 void Compositor::Shutdown() {
     ReleaseGl();
-    delete static_cast<stbtt_fontinfo *>(font_info_);
-    font_info_ = nullptr;
-    font_data_.clear();
-    font_path_.clear();
-    font_ready_ = false;
+    ClearFontFaces();
     present_cb_ = nullptr;
 }
 
@@ -1986,6 +2502,12 @@ void Compositor::Draw() {
     glUseProgram(prog_.program);
     glDisableVertexAttribArray(prog_.a_opacity);
     glVertexAttrib1f(prog_.a_opacity,1);
+    // Ordinary quads ignore the coverage colors; give the glyph attributes
+    // safe defaults and keep the plain-texture shader path selected until a
+    // glyph batch turns coverage mode on.
+    if (prog_.a_fill >= 0) { glDisableVertexAttribArray(prog_.a_fill); glVertexAttrib3f(prog_.a_fill, 1, 1, 1); }
+    if (prog_.a_outline >= 0) { glDisableVertexAttribArray(prog_.a_outline); glVertexAttrib3f(prog_.a_outline, 0, 0, 0); }
+    glUniform1f(prog_.u_use_coverage, 0);
     glUniform2f(prog_.u_screen, (float)stage_w_, (float)stage_h_);
     glUniform1i(prog_.u_tex, 0);
     glActiveTexture(GL_TEXTURE0);
@@ -2001,6 +2523,9 @@ void Compositor::Draw() {
         glUniform2f(prog_.u_screen,float(stage_w_),float(stage_h_));
         glUniform1i(prog_.u_tex,0);glActiveTexture(GL_TEXTURE0);
         glDisableVertexAttribArray(prog_.a_opacity);glVertexAttrib1f(prog_.a_opacity,1);
+        if (prog_.a_fill >= 0) { glDisableVertexAttribArray(prog_.a_fill); glVertexAttrib3f(prog_.a_fill, 1, 1, 1); }
+        if (prog_.a_outline >= 0) { glDisableVertexAttribArray(prog_.a_outline); glVertexAttrib3f(prog_.a_outline, 0, 0, 0); }
+        glUniform1f(prog_.u_use_coverage, 0);
         glEnable(GL_BLEND);
         glBlendFuncSeparate(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA,GL_ONE,GL_ONE_MINUS_SRC_ALPHA);
         glBindTexture(GL_TEXTURE_2D, l->texture);
@@ -2036,26 +2561,59 @@ void Compositor::Draw() {
                 const auto p0=transform.Point(gx,gy), p1=transform.Point(gx+g.w,gy);
                 const auto p2=transform.Point(gx,gy+g.h), p3=transform.Point(gx+g.w,gy+g.h);
                 auto& vertices=run_for(g.tex);
-                vertices.insert(vertices.end(),{p0.first,p0.second,g.u0,g.v0,alpha,
-                    p1.first,p1.second,g.u1,g.v0,alpha, p2.first,p2.second,g.u0,g.v1,alpha,
-                    p2.first,p2.second,g.u0,g.v1,alpha, p1.first,p1.second,g.u1,g.v0,alpha,
-                    p3.first,p3.second,g.u1,g.v1,alpha});
+                // Interleaved per vertex: x, y, u, v, opacity, fill rgb,
+                // outline rgb (11 floats). Colors ride on the quads so ruby
+                // glyphs can carry their own style while sharing atlas cells.
+                const float fill_r=((g.fill_color>>16)&255)/255.f;
+                const float fill_g=((g.fill_color>>8)&255)/255.f;
+                const float fill_b=(g.fill_color&255)/255.f;
+                const float out_r=((g.outline_color>>16)&255)/255.f;
+                const float out_g=((g.outline_color>>8)&255)/255.f;
+                const float out_b=(g.outline_color&255)/255.f;
+                vertices.insert(vertices.end(),{p0.first,p0.second,g.u0,g.v0,alpha,fill_r,fill_g,fill_b,out_r,out_g,out_b,
+                    p1.first,p1.second,g.u1,g.v0,alpha,fill_r,fill_g,fill_b,out_r,out_g,out_b,
+                    p2.first,p2.second,g.u0,g.v1,alpha,fill_r,fill_g,fill_b,out_r,out_g,out_b,
+                    p2.first,p2.second,g.u0,g.v1,alpha,fill_r,fill_g,fill_b,out_r,out_g,out_b,
+                    p1.first,p1.second,g.u1,g.v0,alpha,fill_r,fill_g,fill_b,out_r,out_g,out_b,
+                    p3.first,p3.second,g.u1,g.v1,alpha,fill_r,fill_g,fill_b,out_r,out_g,out_b});
             }
             for (size_t ri = 0; ri < used_runs; ++ri) {
                 const auto& kv = draw_glyph_runs_[ri];
                 if (kv.second.empty()) continue;
                 glBindTexture(GL_TEXTURE_2D, kv.first);
                 glUniform1f(prog_.u_alpha,ea);
-                glVertexAttribPointer(prog_.a_pos,2,GL_FLOAT,GL_FALSE,20,kv.second.data());
+                // Atlas pages are coverage, not color: switch the fragment
+                // shader to rebuild RGB from a_fill/a_outline.
+                glUniform1f(prog_.u_use_coverage,1);
+                glVertexAttribPointer(prog_.a_pos,2,GL_FLOAT,GL_FALSE,44,kv.second.data());
                 glEnableVertexAttribArray(prog_.a_pos);
-                glVertexAttribPointer(prog_.a_uv,2,GL_FLOAT,GL_FALSE,20,kv.second.data()+2);
+                glVertexAttribPointer(prog_.a_uv,2,GL_FLOAT,GL_FALSE,44,kv.second.data()+2);
                 glEnableVertexAttribArray(prog_.a_uv);
-                glVertexAttribPointer(prog_.a_opacity,1,GL_FLOAT,GL_FALSE,20,kv.second.data()+4);
+                glVertexAttribPointer(prog_.a_opacity,1,GL_FLOAT,GL_FALSE,44,kv.second.data()+4);
                 glEnableVertexAttribArray(prog_.a_opacity);
-                glDrawArrays(GL_TRIANGLES,0,kv.second.size()/5);
+                if (prog_.a_fill >= 0) {
+                    glVertexAttribPointer(prog_.a_fill,3,GL_FLOAT,GL_FALSE,44,kv.second.data()+5);
+                    glEnableVertexAttribArray(prog_.a_fill);
+                }
+                if (prog_.a_outline >= 0) {
+                    glVertexAttribPointer(prog_.a_outline,3,GL_FLOAT,GL_FALSE,44,kv.second.data()+8);
+                    glEnableVertexAttribArray(prog_.a_outline);
+                }
+                glDrawArrays(GL_TRIANGLES,0,kv.second.size()/11);
                 glDisableVertexAttribArray(prog_.a_opacity);
                 glVertexAttrib1f(prog_.a_opacity,1);
+                if (prog_.a_fill >= 0) {
+                    glDisableVertexAttribArray(prog_.a_fill);
+                    glVertexAttrib3f(prog_.a_fill,1,1,1);
+                }
+                if (prog_.a_outline >= 0) {
+                    glDisableVertexAttribArray(prog_.a_outline);
+                    glVertexAttrib3f(prog_.a_outline,0,0,0);
+                }
+                glUniform1f(prog_.u_use_coverage,0);
             }
+            // Later leaves and the final scene composite use plain textures.
+            glUniform1f(prog_.u_use_coverage,0);
             return;
         }
         if (!l->mesh.empty() && l->mesh.size() % 4 == 0) {
@@ -2196,6 +2754,8 @@ void Compositor::Draw() {
     glBindTexture(GL_TEXTURE_2D, scene_tex_);
     glUniform1f(prog_.u_top_down,0);
     glUniform1f(prog_.u_alpha, 1);
+    // The composed scene is a plain RGBA texture, never a coverage atlas.
+    glUniform1f(prog_.u_use_coverage, 0);
     const float w = float(stage_w_), h = float(stage_h_);
     const float screen[16] = {0,0,0,1, w,0,1,1, 0,h,0,0, w,h,1,0};
     glVertexAttribPointer(prog_.a_pos, 2, GL_FLOAT, GL_FALSE, 16, screen);
@@ -2279,6 +2839,10 @@ uint32_t Compositor::RenderStageMask(const std::string &key, const std::vector<s
     glActiveTexture(GL_TEXTURE0);
     glDisableVertexAttribArray(prog_.a_opacity);
     glVertexAttrib1f(prog_.a_opacity, 1);
+    if (prog_.a_fill >= 0) { glDisableVertexAttribArray(prog_.a_fill); glVertexAttrib3f(prog_.a_fill, 1, 1, 1); }
+    if (prog_.a_outline >= 0) { glDisableVertexAttribArray(prog_.a_outline); glVertexAttrib3f(prog_.a_outline, 0, 0, 0); }
+    // Stage-mask sources are ordinary textures, not coverage atlas pages.
+    glUniform1f(prog_.u_use_coverage, 0);
     glEnable(GL_BLEND);
     // Premultiplied over-compositing accumulates overlapping mask shapes into
     // one coverage (the reference host draws every mask command).
@@ -2397,9 +2961,8 @@ bool Compositor::SetPixels(const std::string& id, const uint8_t* rgba, int width
     return false;
 }
 uint32_t Compositor::CreateTexture(const uint8_t *, int, int) { return 0; }
-bool Compositor::LoadImage(const std::string &id, const std::string &file) {
-    ++revision_;
-    if (!packs_) return false;
+bool Compositor::DecodeImageFile(const std::string &file, int &w, int &h,
+                                 std::vector<uint8_t> &rgba) {
     static const char *kExtensions[] = {"", ".png", ".jpg", ".jpeg"};
     std::vector<uint8_t> bytes;
     std::string resolved;
@@ -2411,28 +2974,58 @@ bool Compositor::LoadImage(const std::string &id, const std::string &file) {
         Log(kLogWarn, "lyc: image not found: " + file);
         return false;
     }
-    int w = 0, h = 0, channels = 0;
+    int channels = 0;
     uint8_t *pixels = stbi_load_from_memory(bytes.data(), (int)bytes.size(),
                                             &w, &h, &channels, 4);
     if (!pixels) {
         Log(kLogWarn, "lyc: decode failed: " + file);
         return false;
     }
+    rgba.assign(pixels, pixels + static_cast<size_t>(w) * h * 4);
     stbi_image_free(pixels);
-    for (auto &l : layers_) {
-        if (l.id == id) {
-            l.source_file = file;
-            l.texture = kHostTexture;
-            l.tex_w = w; l.tex_h = h;
-            l.content_x = l.content_y = 0;
-            l.w = (float)w; l.h = (float)h;
-            l.u0 = l.v0 = 0; l.u1 = l.v1 = 1;
-            return true;
-        }
+    return true;
+}
+bool Compositor::RebuildLayerImage(uint32_t) { return false; }
+bool Compositor::EditLayerPixels(const std::string &id, const std::string &mode,
+                                 const std::string &, const std::string &, int, int) {
+    Log(kLogWarn, "[lyedit] pixel edits require a GL context; ignoring " +
+                      mode + " for " + id);
+    return false;
+}
+bool Compositor::LoadImage(const std::string &id, const std::string &file,
+                           const std::string &mask) {
+    ++revision_;
+    if (!packs_) return false;
+    uint32_t existing = kNoLayer;
+    for (size_t i = 0; i < layers_.size(); ++i)
+        if (layers_[i].id == id) { existing = static_cast<uint32_t>(i); break; }
+    std::string effective_mask =
+        existing != kNoLayer ? layers_[existing].mask_file : std::string();
+    if (!mask.empty() &&
+        (existing == kNoLayer || layers_[existing].effect.shader.empty()))
+        effective_mask = mask;
+    int w = 0, h = 0;
+    std::vector<uint8_t> rgba;
+    if (!DecodeImageFile(file, w, h, rgba)) return false;
+    if (existing != kNoLayer) {
+        Layer &l = layers_[existing];
+        l.source_file = file;
+        l.mask_file = effective_mask;
+        if (!effective_mask.empty() && l.effect.shader.empty())
+            l.effect.parameters["mask"] = effective_mask;
+        l.texture = kHostTexture;
+        l.tex_w = w; l.tex_h = h;
+        l.content_x = l.content_y = 0;
+        l.w = (float)w; l.h = (float)h;
+        l.u0 = l.v0 = 0; l.u1 = l.v1 = 1;
+        l.edit_pixels.clear(); l.edit_w = l.edit_h = 0; l.edit_steps.clear();
+        return true;
     }
     Layer l;
     l.id = id;
     l.source_file = file;
+    l.mask_file = effective_mask;
+    if (!effective_mask.empty()) l.effect.parameters["mask"] = effective_mask;
     l.texture = kHostTexture;
     l.tex_w = w; l.tex_h = h;
     l.w = (float)w; l.h = (float)h;
@@ -2446,6 +3039,10 @@ void Compositor::SetProps(const std::string &id,
     ++revision_;
     for (auto &l : layers_) {
         if (l.id != id) continue;
+        const bool shader_active = !l.effect.shader.empty() ||
+            (attrs.count("shader") && !attrs.at("shader").empty());
+        const auto mask_attr = attrs.find("mask");
+        const bool image_mask = mask_attr != attrs.end() && !shader_active;
         l.effect.Set(attrs);
         if(attrs.count("rotate") || attrs.count("xscale") || attrs.count("yscale") ||
            attrs.count("zoom") || attrs.count("reversex") || attrs.count("reversey"))l.affine=false;
@@ -2489,6 +3086,9 @@ void Compositor::SetProps(const std::string &id,
             }
         }
         l.z = 0;
+        // No GL pixels in the host stub; retain the property so a later real
+        // load can apply it and geometry/hit tests stay consistent.
+        if (image_mask) l.mask_file = mask_attr->second;
         return;
     }
     // texture-less ghost layer for pure transform holders
@@ -2526,6 +3126,7 @@ bool Compositor::SetText(const std::string &id, const std::string &text,
                          const std::map<std::string, std::string>& style,
                          const std::vector<TextRuby>& ruby) {
     ++revision_;
+    ++text_serial_;
     if (text.empty()) return false;
     const auto save_style = [&](Layer& layer) {
         layer.text = text;
@@ -2568,7 +3169,12 @@ bool Compositor::SetText(const std::string &id, const std::string &text,
                       std::to_string(th) + " '" + text.substr(0, 24) + "'");
     return true;
 }
-void Compositor::Shutdown() { InvalidateLayerIndex(); layers_.clear(); present_cb_ = nullptr; }
+void Compositor::Shutdown() {
+    InvalidateLayerIndex();
+    layers_.clear();
+    ClearFontFaces();
+    present_cb_ = nullptr;
+}
 void Compositor::ReleaseGl() { ++revision_; InvalidateLayerIndex(); layers_.clear(); tweens_.clear(); tween_set_.clear(); collecting_tweens_ = false; trans_active_ = false; gl_ready_ = false; }
 uint32_t Compositor::RenderStageMask(const std::string &, const std::vector<std::string> &) { return 0; }
 uint32_t Compositor::RenderStageMask(int, const std::vector<std::string> &) { return 0; }
@@ -2751,6 +3357,19 @@ bool Compositor::CaptureScene(std::vector<SavedCommand>& output, std::string& er
                             std::to_string(static_cast<int>(std::lround((layer.v1-layer.v0) * layer.tex_h)));
         }
         next.push_back(std::move(props));
+        // [lyedit] replay steps in application order; the restored layer
+        // re-reads its base image (from the lyc above) and repeats the edits.
+        for (const auto& step : layer.edit_steps) {
+            SavedCommand edit{"lyedit", {}};
+            auto& a = edit.attrs;
+            a["id"] = layer.id;
+            a["mode"] = step.mode;
+            if (!step.color.empty()) a["tint"] = step.color;
+            if (!step.file.empty()) a["file"] = step.file;
+            if (step.left != 0) a["left"] = std::to_string(step.left);
+            if (step.top != 0) a["top"] = std::to_string(step.top);
+            next.push_back(std::move(edit));
+        }
         if (layer.message_overlay) next.push_back({"chgmsg", {{"id", layer.id}, {"layered", "0"}}});
         if (!layer.text.empty()) {
             if (font_path_.empty()) return CheckpointError(error, "text layer has no font source");
@@ -2831,6 +3450,44 @@ bool Compositor::ValidateScene(const std::vector<SavedCommand>& scene, std::stri
                 !CheckpointResource(packs_, save_directory_, mask->second)) {
                 return CheckpointError(error, "scene mask is missing");
             }
+            // [lyc mask=] is carried through the lyprop parameters. It is
+            // only an image path when the layer is not shader-driven; shader
+            // layers reuse the key as a layer reference.
+            const auto image_mask = command.attrs.find("mask");
+            const auto shader = command.attrs.find("shader");
+            const bool shader_active =
+                (shader != command.attrs.end() && !shader->second.empty());
+            if (!shader_active && image_mask != command.attrs.end() &&
+                !image_mask->second.empty() &&
+                !CheckpointResource(packs_, save_directory_, image_mask->second)) {
+                return CheckpointError(error, "scene image mask is missing");
+            }
+        } else if (command.name == "lyedit") {
+            const auto mode = command.attrs.find("mode");
+            const bool known = mode != command.attrs.end() &&
+                (mode->second == "negative" || mode->second == "gray" ||
+                 mode->second == "sepia" || mode->second == "add" ||
+                 mode->second == "multiply" || mode->second == "blend");
+            if (!known) return CheckpointError(error, "invalid lyedit mode");
+            if (mode->second == "blend") {
+                const auto file = command.attrs.find("file");
+                if (file == command.attrs.end() || file->second.empty() ||
+                    !CheckpointResource(packs_, save_directory_, file->second)) {
+                    return CheckpointError(error, "lyedit blend overlay is missing");
+                }
+            }
+            const auto tint = command.attrs.find("tint");
+            if (tint != command.attrs.end()) {
+                uint8_t color[4];
+                if (!ParseEditColor(tint->second, color))
+                    return CheckpointError(error, "invalid lyedit color");
+            }
+            if ((command.attrs.count("left") &&
+                 !CheckpointInteger(command.attrs.at("left"), INT32_MIN, INT32_MAX)) ||
+                (command.attrs.count("top") &&
+                 !CheckpointInteger(command.attrs.at("top"), INT32_MIN, INT32_MAX))) {
+                return CheckpointError(error, "invalid lyedit offset");
+            }
         } else if (command.name == "lyevent") {
             if (command.attrs.count("type") == 0) {
                 return CheckpointError(error, "scene event has no type");
@@ -2910,6 +3567,19 @@ bool Compositor::RestoreScene(const std::vector<SavedCommand>& scene, std::strin
             }
         } else if (command.name == "lyprop") {
             SetProps(id, command.attrs);
+        } else if (command.name == "lyedit") {
+            const auto tint = command.attrs.find("tint");
+            const auto overlay = command.attrs.find("file");
+            const int left = command.attrs.count("left")
+                ? std::stoi(command.attrs.at("left")) : 0;
+            const int top = command.attrs.count("top")
+                ? std::stoi(command.attrs.at("top")) : 0;
+            if (!EditLayerPixels(id, command.attrs.at("mode"),
+                                 tint == command.attrs.end() ? std::string() : tint->second,
+                                 overlay == command.attrs.end() ? std::string() : overlay->second,
+                                 left, top)) {
+                return CheckpointError(error, "failed to restore scene image edit");
+            }
         } else if (command.name == "chgmsg") {
             SetMessageLayered(id, command.attrs.at("layered") != "0");
         } else if (command.name == "font") {

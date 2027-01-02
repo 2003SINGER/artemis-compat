@@ -23,6 +23,7 @@
 #include <cstring>
 #include <cctype>
 #include <cstdint>
+#include <algorithm>
 #include <new>       // placement new for the E-mote proxy userdata
 #include <chrono>
 #include <cmath>
@@ -687,6 +688,7 @@ LuaEngine *LuaEngine::Self(lua_State *L) {
 }
 
 LuaEngine::~LuaEngine() {
+    if (read_history_dirty_ && !save_dir_.empty()) SaveReadHistory();
     // EngineContext retires the runner before closing Lua. Finalizers may
     // still query the live bridge, but must not reach that destroyed runner
     // through either the wait poll or a captured native flow callback.
@@ -889,6 +891,13 @@ bool LuaEngine::Init(PackManager *packs, const Ini &systemIni,
         {"getFrameNumber", l_getFrameNumber},
         {"getTouchPoint", l_getTouchPoint},
         {"setFlickSensitivity", l_setFlickSensitivity},
+        // Core audio volume API (0..1, independent of the framework's s.*
+        // volume variables) and explicit quit request.
+        {"setMasterVolume", l_setMasterVolume},
+        {"setBgmVolume", l_setBgmVolume},
+        {"setSeVolume", l_setSeVolume},
+        {"setVoiceVolume", l_setVoiceVolume},
+        {"exit", l_exit},
         {"getScriptBlock", l_getScriptBlock},
         {"bindSurface", l_noop},
         {"clearSurfaceLoadQueue", l_noop},
@@ -898,6 +907,7 @@ bool LuaEngine::Init(PackManager *packs, const Ini &systemIni,
         // getfgfilepos → "pos,x,y[,w,h,frames,com]").
         {"unbindSurface", l_noop},
         {"loadPngComments", l_loadPngComments},
+        {"restoreFontCache", l_restoreFontCache},
         {"createEmoteLayer", l_createEmoteLayer},
         {"getEmoteLayer", l_getEmoteLayer},
         {"getEmoteVersion", l_getEmoteVersion},
@@ -958,13 +968,27 @@ bool LuaEngine::Init(PackManager *packs, const Ini &systemIni,
 LuaEngine::LuaEngine() = default;
 
 
-// e:var(name) — script vars first, then engine system values (s.*), else ""
+bool LuaEngine::IsManagedSysKey(const std::string &name) {
+    if (name.rfind("s.", 0) != 0) return false;
+    const std::string k = name.substr(2);
+    return k == "os" || k == "savepath" || k == "datapath" ||
+           k == "screen_width" || k == "screen_height" ||
+           k == "engineversion" || k == "savedataversion" || k == "llp64" ||
+           k == "windowstouch" || k == "windowsversion" ||
+           k == "windowsfeaturelevel" || k == "current_message_layer" ||
+           k.rfind("status.", 0) == 0;
+}
+
+// e:var(name) — script vars first (except engine-owned s.* keys), then engine
+// system values, else "0" for persistent/bare banks and "" for scratch banks.
 std::string LuaEngine::ResolveValue(const std::string& value) const {
     if(value.empty() || value.front()!='$') return value;
     std::string result;
     const auto variable=[this](const std::string& name) {
-        const auto found=vars_.find(name);
-        if(found!=vars_.end()) return found->second;
+        if (!IsManagedSysKey(name)) {
+            const auto found=vars_.find(name);
+            if(found!=vars_.end()) return found->second;
+        }
         const auto key=name.compare(0,2,"s.")==0 ? name.substr(2) : name;
         const auto system=sysvals_.find(key);
         return system!=sysvals_.end() ? system->second : std::string("0");
@@ -1013,20 +1037,27 @@ void LuaEngine::ClearVarScopes() { var_scopes_.clear(); }
 int LuaEngine::l_var(lua_State *L) {
     LuaEngine *self = Self(L);
     const char *name = luaL_checkstring(L, 2);
-    auto it = self->vars_.find(name);
+    const std::string full(name);
+    const bool managed_sys = IsManagedSysKey(full);
+    auto it = managed_sys ? self->vars_.end() : self->vars_.find(full);
     if (it == self->vars_.end()) {
         // system values are stored bare ("engineversion"); the script queries
         // them with the "s." prefix ("s.engineversion")
-        std::string key(name);
+        std::string key(full);
         if (key.rfind("s.", 0) == 0) key.erase(0, 2);
         auto sit = self->sysvals_.find(key);
         Log(kLogDebug, std::string("e:var('") + name + "') -> sys " +
                            (sit == self->sysvals_.end() ? "(miss)" : sit->second));
-        // Unassigned bare tag parameters use the numeric sentinel expected
-        // by legacy parameter fallbacks. Named variable banks retain their
-        // empty-string default, and an explicitly stored empty value wins.
-        const char* missing = key.find('.') == std::string::npos &&
-                              std::string(name).rfind("s.", 0) != 0 ? "0" : "";
+        // Unassigned bare tag parameters and persistent/stack banks (g.*,
+        // st.*, f.*) return "0" in native Artemis (e.g. init.lua
+        // `e:var("g.win32x64") == "0"`, fileio.lua `fload_pluto` `p ~= "0"`,
+        // varstack.lua `e:var("st.varistack.max") + 1`). Temporary/system/save
+        // scratch keys (t.*, s.*, save.*) retain empty-string default, and an
+        // explicitly stored empty value in vars_ always wins.
+        const bool empty_default = full.rfind("s.", 0) == 0 ||
+                                   full.rfind("t.", 0) == 0 ||
+                                   full.rfind("save.", 0) == 0;
+        const char* missing = empty_default ? "" : "0";
         lua_pushstring(L, sit == self->sysvals_.end() ? missing : sit->second.c_str());
     } else {
         lua_pushlstring(L, it->second.data(),it->second.size());
@@ -1062,8 +1093,28 @@ namespace {
 // pass "sjis"/"utf8"; UTF-16 is part of the same conversion surface. Match
 // labels case-insensitively and ignore '-', '_' and spaces so "UTF-8",
 // "utf8", "Shift_JIS" and "shift-jis" all select the same code page.
-// Unknown labels fall back to UTF-8, as the reference host adapter does.
+// Unknown labels fall back to UTF-8, as the reference host adapter does; an
+// empty source label is auto-detected (UTF-8 first, then CP932).
 enum class TextEncoding { Utf8, Cp932, Utf16Le, Utf16Be };
+
+bool ValidUtf8(const std::string &s) {
+    size_t i = 0;
+    while (i < s.size()) {
+        const unsigned char c = static_cast<unsigned char>(s[i]);
+        size_t n = 0;
+        if (c < 0x80) n = 1;
+        else if ((c & 0xE0) == 0xC0) n = 2;
+        else if ((c & 0xF0) == 0xE0) n = 3;
+        else if ((c & 0xF8) == 0xF0) n = 4;
+        else return false;
+        if (i + n > s.size()) return false;
+        for (size_t k = 1; k < n; ++k)
+            if ((static_cast<unsigned char>(s[i + k]) & 0xC0) != 0x80)
+                return false;
+        i += n;
+    }
+    return true;
+}
 
 TextEncoding ClassifyEncoding(const std::string &raw, bool *known) {
     std::string label;
@@ -1241,8 +1292,17 @@ int LuaEngine::l_convertEncoding(lua_State *L) {
     const std::string to_raw = text("to");
     bool from_known = true;
     bool to_known = true;
-    const TextEncoding from = ClassifyEncoding(from_raw, &from_known);
+    TextEncoding from = ClassifyEncoding(from_raw, &from_known);
     const TextEncoding to = ClassifyEncoding(to_raw, &to_known);
+    if (from_raw.empty()) {
+        // Empty source label: prefer valid UTF-8, otherwise probe CP932, like
+        // the reference host adapter's auto-detection.
+        std::string probe;
+        if (ValidUtf8(input)) from = TextEncoding::Utf8;
+        else if (ShiftJisToUtf8(input, probe)) from = TextEncoding::Cp932;
+        else from = TextEncoding::Utf8;
+        from_known = true;
+    }
     if (!from_known || !to_known) {
         static std::set<std::string> reported;
         const std::string label = !from_known ? from_raw : to_raw;
@@ -1731,21 +1791,56 @@ void LuaEngine::ClickAt(float x, float y) {
     pending_click_=true;click_x_=x;click_y_=y;
 }
 
-void LuaEngine::AdvanceByInput() {
+void LuaEngine::AdvanceByInput(bool physical) {
     if (advanced_this_frame_) return;
     advanced_this_frame_ = true;
-    if (auto_enabled_ && auto_stop_click_) { SetAutoMode(false); return; }
+    if (auto_enabled_ && auto_stop_click_) {
+        if (physical) { SetAutoMode(false); return; }
+        // Script-injected Decide (e.g. a framework's dummy click) advances
+        // the page without cancelling auto mode.
+    }
     if (wait_accept_input_ && compositor_ && compositor_->FinishText(NowMs())) return;
     if (wait_accept_input_) SetWaiting(false);
 }
 
 void LuaEngine::DispatchFrameInput() {
+    // Roles are sampled before any pointer/onpush callback can reconfigure
+    // keyconfig during this frame's edge dispatch.
+    const auto edge_roles = key_roles_;
+    // [exkey] waiting for specific button codes: only a matching key press
+    // releases the wait. The key is claimed by the wait (core KeyWait), so it
+    // is not also delivered as an advance/role edge this frame. A plain click
+    // does not satisfy a non-empty button list; wait_accept_input_ is false
+    // so AdvanceByInput leaves the wait untouched.
+    if (waiting_ && !key_wait_buttons_.empty()) {
+        bool pressed = false;
+        for (int key : key_wait_buttons_) {
+            if (key == 1) {
+                if (pending_click_ || input_.Query(1, InputState::Decide)) {
+                    pending_click_ = false;
+                    pressed = true;
+                    break;
+                }
+            } else if (input_.Query(key, InputState::Decide) ||
+                       input_.Query(key, InputState::DownEdge)) {
+                pressed = true;
+                break;
+            }
+        }
+        if (pressed) {
+            key_wait_buttons_.clear();
+            SetWaiting(false);
+            return;
+        }
+    }
     // A queued pointer tap is already a completed physical action. Layer hit
     // testing remains valid even when the script masks Decide to suppress the
     // separate CLICK key role (save/load screens use this while editing slots).
     const bool direct_click=pending_click_;
     const bool click=direct_click ||
         (input_.Overridden(1) && input_.Query(1,InputState::Decide));
+    const bool physical_click = direct_click ||
+        (!input_.Overridden(1) && input_.Query(1, InputState::Decide));
     const float x=direct_click ? click_x_ : mouse_x_;
     const float y=direct_click ? click_y_ : mouse_y_;
     pending_click_=false;
@@ -1765,7 +1860,7 @@ void LuaEngine::DispatchFrameInput() {
     }
     if (click && (direct_click || !input_.Overridden(1) || input_.Query(1,InputState::Decide)))
         DispatchClick(x, y, !direct_click || !input_.Overridden(1) ||
-                              input_.Query(1, InputState::Decide));
+                              input_.Query(1, InputState::Decide), physical_click);
     // Key callbacks can alter their registrations, enqueue scripts, or emit
     // another virtual key. Iterate key ids, then evaluate the click role once.
     for (int key=2;key<InputState::Count;++key) {
@@ -1776,19 +1871,29 @@ void LuaEngine::DispatchFrameInput() {
         if (input_.Query(key,InputState::Decide) || (repeat && input_.Query(key,InputState::Push)))
             FireOnPush(key);
     }
-    const auto role=key_roles_.find(0);
-    if(role!=key_roles_.end()) {
-        for(int key:role->second) if(input_.Query(key,InputState::Decide)) {
-            AdvanceByInput();break;
+    for (int key : RoleKeys(0)) {
+        if (input_.Query(key, InputState::Decide)) {
+            AdvanceByInput(false);
+            break;
         }
-    } else if(input_.Query(13,InputState::Decide)) AdvanceByInput();
+    }
+
+    // Discrete keyconfig roles (hide / backlog / auto / skip / avoid).
+    DispatchKeyRoles(edge_roles);
+
+    // Unified skip decision entry point for keyboard/Ctrl/controller/UI.
+    bool ctrl_down = false;
+    for (int key : RoleKeys(14))
+        if (input_.Query(key, InputState::Down)) { ctrl_down = true; break; }
+    SetControlSkip(ctrl_down);
+    EvaluateSkipControl();
 }
 
-void LuaEngine::DispatchClick(float x, float y, bool allow_fallback) {
+void LuaEngine::DispatchClick(float x, float y, bool allow_fallback, bool physical) {
     if (!compositor_) {
         if (!allow_fallback) return;
         if (onpush_.count(1)) FireOnPush(1);
-        else AdvanceByInput();
+        else AdvanceByInput(physical);
         return;
     }
     // KrKr2-Next: the real engine dispatches a click to the frontmost layer
@@ -1821,7 +1926,7 @@ void LuaEngine::DispatchClick(float x, float y, bool allow_fallback) {
         DoString("if btn then btn.cursor=nil end", "clear-btn-cursor");
         if (!allow_fallback) return;
         if (onpush_.count(1)) { Log(kLogInfo, "click: fallback -> onpush key 1"); FireOnPush(1); }
-        else { Log(kLogInfo, "click: fallback -> advance"); AdvanceByInput(); }
+        else { Log(kLogInfo, "click: fallback -> advance"); AdvanceByInput(physical); }
         return;
     }
     if (!FilterEvent("lyevent", attrs)) return;
@@ -1832,7 +1937,8 @@ void LuaEngine::DispatchClick(float x, float y, bool allow_fallback) {
     // rollover so the framework can establish its button cursor. HoverMove
     // already delivered it for a hovered button; do not deactivate/reactivate
     // the same framework button a second time before its click handler runs.
-    if (id != hover_id_)
+    const bool hover_over_ran = id != hover_id_;
+    if (hover_over_ran)
         for (const auto &kv : attrs) {   // over (pressed phase)
             if (kv.first != "over" || kv.second.empty()) continue;
             // The new target may belong to another button group. Clear both
@@ -1884,6 +1990,37 @@ void LuaEngine::DispatchClick(float x, float y, bool allow_fallback) {
         bool self_contained = false;
         for (const auto &kv : attrs)
             if (kv.first == "lua" && !kv.second.empty()) self_contained = true;
+        // HoverMove can have set hover_id_ while the framework's waitflag was
+        // still up: btn_over() then refused to establish btn.cursor, so the
+        // cached hover_id_ must not suppress a retry on the next click. The
+        // first click only releases the wait; without this retry every later
+        // click calls btn_clickex with a nil cursor and btn_click never runs
+        // (title START dead until the pointer leaves and re-enters).
+        if (!self_contained && !hover_over_ran) {
+            std::string event_key;
+            for (const auto &kv : attrs)
+                if (kv.first == "key") event_key = kv.second;
+            bool has_btn = false;
+            bool cursor_matches = event_key.empty();
+            if (!event_key.empty()) {
+                lua_getglobal(L_, "btn");
+                if (lua_istable(L_, -1)) {
+                    has_btn = true;
+                    lua_getfield(L_, -1, "cursor");
+                    const char *cur = lua_tostring(L_, -1);
+                    cursor_matches = cur && event_key == cur;
+                    lua_pop(L_, 1);
+                }
+                lua_pop(L_, 1);
+            }
+            if (has_btn && !cursor_matches) {
+                for (const auto &kv : attrs) {
+                    if (kv.first != "over" || kv.second.empty()) continue;
+                    CallEvent(kv.second, attrs, false);
+                    break;
+                }
+            }
+        }
         Log(kLogInfo, "click: button " + std::string(self_contained ? "handler" : "cursor-sync") +
                       " path id='" + id + "'" + (self_contained ? "" : " -> onpush key 1"));
         for (const auto &kv : attrs)     // cursor-sync (function = btn_clickex)
@@ -2120,6 +2257,182 @@ void LuaEngine::SetAutoMode(bool enabled) {
     if (script_runner_) script_runner_->EndEvent(token);
 }
 
+std::set<int> LuaEngine::RoleKeys(int role) const {
+    const auto it = key_roles_.find(role);
+    if (it != key_roles_.end()) return it->second;
+    // Core default_keymap (Windows). Mouse left (1/138) and wheel-down (137)
+    // reach advance through the pointer path instead of this table; explicit
+    // keyconfig role=0 can still bind them. An explicit `keys=""` override is
+    // stored in key_roles_ and returns above, disabling the role.
+    switch (role) {
+        case 0: return {13, 137};
+        case 3: case 4: return {32};
+        case 5: return {38, 136};
+        case 9: return {65};
+        case 12: case 13: return {16};
+        case 14: return {17};
+        default: return {};
+    }
+}
+
+bool LuaEngine::RoleHasKey(int role, int key) const {
+    return RoleKeys(role).count(key) != 0;
+}
+
+void LuaEngine::DispatchKeyRoles(const std::map<int, std::set<int>> &roles) {
+    // Core handle_role_key_edge: role 0 only reacts to Decide (handled in
+    // DispatchFrameInput); every other discrete role reacts to a key edge or
+    // an explicit Decide override; role 14 is held and handled separately.
+    const auto roleKeys = [&](int role) -> std::set<int> {
+        const auto it = roles.find(role);
+        if (it != roles.end()) return it->second;
+        switch (role) {
+            case 3: case 4: return {32};
+            case 5: return {38, 136};
+            case 9: return {65};
+            case 12: case 13: return {16};
+            default: return {};
+        }
+    };
+    const auto has = [&](int role, int key) {
+        const auto keys = roleKeys(role);
+        return keys.count(key) != 0;
+    };
+    for (int key = 0; key < InputState::Count; ++key) {
+        if (!(input_.Query(key, InputState::DownEdge) ||
+              input_.Query(key, InputState::Decide)))
+            continue;
+        for (int role = 3; role <= 16; ++role) {
+            if (!has(role, key)) continue;
+            switch (role) {
+                case 3: ToggleHideMode(); break;
+                case 4: if (!has(3, key)) ExitHideMode(); break;
+                case 5: FireNamedEvent("onbacklogin"); break;
+                case 6: FireNamedEvent("onbacklogout"); break;
+                case 9: SetAutoMode(true); break;
+                case 10:
+                case 11:
+                    if (!has(9, key)) SetAutoMode(false);
+                    break;
+                case 12:
+                    if (has(13, key)) SetCommandSkip(!command_skip_);
+                    else SetCommandSkip(true);
+                    break;
+                case 13:
+                    if (!has(12, key)) SetCommandSkip(false);
+                    break;
+                case 15:
+                    if (has(16, key)) SetAvoid(!avoid_active_);
+                    else SetAvoid(true);
+                    break;
+                case 16:
+                    if (!has(15, key)) SetAvoid(false);
+                    break;
+                default: break;
+            }
+        }
+    }
+}
+
+void LuaEngine::ToggleHideMode() {
+    if (hide_active_) ExitHideMode();
+    else EnterHideMode();
+}
+
+void LuaEngine::EnterHideMode() {
+    if (!compositor_ || !hide_allowed_ || hide_active_) return;
+    std::vector<std::string> targets = hide_window_;
+    if (!msg_layer_.empty() &&
+        std::find(targets.begin(), targets.end(), msg_layer_) == targets.end())
+        targets.push_back(msg_layer_);
+    hidden_layers_.clear();
+    for (const auto &id : targets) {
+        const auto info = compositor_->GetLayerInfo(id);
+        if (!info.found) continue;
+        hidden_layers_.emplace_back(id, info.visible);
+        if (info.visible) compositor_->SetProps(id, {{"visible", "0"}});
+    }
+    hide_active_ = true;
+    FireNamedEvent("onhidein");
+}
+
+void LuaEngine::ExitHideMode() {
+    if (!hide_active_) return;
+    if (compositor_)
+        for (auto it = hidden_layers_.rbegin(); it != hidden_layers_.rend(); ++it)
+            if (it->second) compositor_->SetProps(it->first, {{"visible", "1"}});
+    hidden_layers_.clear();
+    hide_active_ = false;
+    FireNamedEvent("onhideout");
+}
+
+void LuaEngine::SetAvoid(bool enabled) {
+    if (enabled && avoid_file_.empty()) return;
+    if (avoid_active_ == enabled) return;
+    avoid_active_ = enabled;
+    sysvals_["status.avoid"] = enabled ? "1" : "0";
+}
+
+void LuaEngine::ResetControlModesForLoad() {
+    // Core reset_control_modes_for_load: transient playback controls never
+    // survive a slot load, and no mode-out callbacks may run while the script
+    // is still being restored.
+    auto_enabled_ = false;
+    auto_timer_.Reset();
+    sysvals_["status.automode"] = "0";
+    command_skip_ = false;
+    sysvals_["status.commandskip"] = "0";
+    control_skip_ = false;
+    sysvals_["status.controlskip"] = "0";
+    hide_active_ = false;
+    hidden_layers_.clear();
+    avoid_active_ = false;
+    sysvals_["status.avoid"] = "0";
+    transition_input_ = 1;
+    transition_waiting_ = false;
+}
+
+void LuaEngine::SetCommandSkip(bool enabled) {
+    if (enabled && !skip_allowed_) return;
+    if (command_skip_ == enabled) return;
+    command_skip_ = enabled;
+    sysvals_["status.commandskip"] = enabled ? "1" : "0";
+    FireNamedEvent(enabled ? "oncommandskipin" : "oncommandskipout");
+}
+
+void LuaEngine::SetControlSkip(bool enabled) {
+    if (control_skip_ == enabled) return;
+    control_skip_ = enabled;
+    sysvals_["status.controlskip"] = enabled ? "1" : "0";
+    FireNamedEvent(enabled ? "oncontrolskipin" : "oncontrolskipout");
+}
+
+void LuaEngine::EvaluateSkipControl() {
+    if (!waiting_) return;
+    const bool had_text = page_has_text_;
+    const bool had_gated = page_has_gated_read_;
+    const bool was_read = page_was_read_;
+
+    if (had_text && command_skip_ && !control_skip_ && !skip_unread_ && had_gated && !was_read) {
+        SetCommandSkip(false);
+        return;
+    }
+    // Never auto-select choices/links during forced skip. A link section can
+    // end before the page's click wait ([link]...[/link][@]); keep the
+    // protection sticky for the whole page until the wait is consumed.
+    if (link_active_ || page_has_choice_) return;
+    // A click wait that only accepts a specific [exkey] button is not
+    // releasable by advance input, but skip mode still ends it (core treats
+    // KeyWait as a skippable input wait).
+    if ((!wait_accept_input_ && key_wait_buttons_.empty()) || timed_wait_ ||
+        se_wait_ || !video_wait_.empty())
+        return;
+    if (control_skip_ || (command_skip_ && skip_allowed_)) {
+        if (compositor_) compositor_->FinishText(NowMs());
+        SetWaiting(false);
+    }
+}
+
 void LuaEngine::FireNamedEvent(const std::string &key) {
     const auto it = named_events_.find(key);
     if (it == named_events_.end()) return;
@@ -2146,7 +2459,19 @@ void LuaEngine::SetWaiting(bool w) {
     // flg.waitflag — the framework stayed in "wait" mode forever and every
     // later click was consumed as a dummy exclick (title buttons dead).
     if (waiting_ && !w) AnnounceWaitState(false);
-    if (!w) { se_wait_ = false; timed_wait_ = false; }
+    if (!w) {
+        se_wait_ = false;
+        timed_wait_ = false;
+        transition_waiting_ = false;
+        // An exkey filter never outlives its wait; a plain click/advance
+        // release then works again for the next wait.
+        key_wait_buttons_.clear();
+        page_has_text_ = false;
+        page_has_gated_read_ = false;
+        page_was_read_ = false;
+        page_has_choice_ = false;
+        last_print_valid_ = false;
+    }
     else if (!timed_wait_ && !se_wait_) wait_accept_input_ = true;
     waiting_ = w;
     if (w) AnnounceWaitState(true);
@@ -2172,9 +2497,11 @@ void LuaEngine::AnnounceWaitState(bool in_wait) {
 
 LuaEngine::WaitState LuaEngine::SuspendWait() {
     WaitState state{waiting_, timed_wait_, wait_accept_input_, click_wait_announced_,
-                    se_wait_, transition_wait_, wait_se_key_, video_wait_, wait_until_, auto_timer_.Elapsed(NowMs())};
+                    se_wait_, transition_wait_, wait_se_key_, video_wait_, wait_until_, auto_timer_.Elapsed(NowMs()),
+                    key_wait_buttons_};
     waiting_ = timed_wait_ = se_wait_ = transition_wait_ = click_wait_announced_ = false;
     video_wait_.clear();
+    key_wait_buttons_.clear();
     auto_timer_.Reset();
     return state;
 }
@@ -2189,6 +2516,13 @@ void LuaEngine::RestoreWait(const WaitState& state) {
     wait_se_key_ = state.sound_key;
     video_wait_ = state.video_key;
     wait_until_ = state.deadline;
+    key_wait_buttons_ = state.key_wait;
+    // A checkpoint cannot carry the exkey button codes (its layout belongs to
+    // asb_parser). Restore such a wait as an ordinary advance wait instead of
+    // leaving an unreleasable one behind.
+    if (waiting_ && !timed_wait_ && !se_wait_ && !transition_wait_ &&
+        !wait_accept_input_ && key_wait_buttons_.empty() && video_wait_.empty())
+        wait_accept_input_ = true;
     auto_timer_.Restore(NowMs(), state.auto_elapsed);
 }
 
@@ -2220,14 +2554,33 @@ bool LuaEngine::IsWaiting() {
         // then clears timed_wait_ itself.
         SetWaiting(false);
     }
+    // [trans input=]: 1 lets skip mode finish the transition, 2 only when
+    // skipping is active; 0 never. A plain click is handled by AdvanceByInput
+    // through wait_accept_input_.
+    if (waiting_ && transition_waiting_ &&
+        (transition_input_ == 1 || transition_input_ == 2) &&
+        (control_skip_ || command_skip_))
+        SetWaiting(false);
     if (se_wait_ && (!sounds_ || !sounds_->IsPlaying(wait_se_key_))) {
         // Same ordering: announce OUT with the {sound} reason intact.
         SetWaiting(false);
     }
+    if (waiting_ && !timed_wait_ && !se_wait_) {
+        EvaluateSkipControl();
+        if (!waiting_) return false;
+    }
     if (waiting_ && !timed_wait_ && !se_wait_ && auto_enabled_) {
         bool blocked = compositor_ && compositor_->PendingTextMs(NowMs()) > 0;
-        for (const auto& key : auto_sync_se_)
-            if (sounds_ && sounds_->IsPlaying(key)) { blocked = true; break; }
+        if (!auto_sync_se_.empty()) {
+            for (const auto& key : auto_sync_se_)
+                if (sounds_ && sounds_->IsPlaying(key)) { blocked = true; break; }
+        } else if (sounds_) {
+            for (const auto& channel : voice_channels_)
+                if (channel.second && sounds_->IsPlaying(channel.first)) {
+                    blocked = true;
+                    break;
+                }
+        }
         const auto delay = vars_.find("s.automodewait");
         const double ms = delay == vars_.end() ? 1000 : std::atof(delay->second.c_str());
         if (auto_timer_.Ready(NowMs(), ms, blocked)) SetWaiting(false);
@@ -2254,8 +2607,56 @@ bool LuaEngine::IsWaiting() {
 void LuaEngine::UpdateVideos() {
     for(auto it=videos_.begin();it!=videos_.end();) {
         it->second->Update(NowMs());
-        if(!it->second->Active()) it=videos_.erase(it); else ++it;
+        if(!it->second->Active()) {
+            // Only a natural non-loop end sets Finished(); a skip click,
+            // replacement, [lydel] or engine teardown stops the player
+            // without firing setonvideofinish.
+            const bool finished=it->second->Finished();
+            const bool fullscreen=it->second->Fullscreen();
+            const std::string id=it->first;
+            it=videos_.erase(it);
+            if(finished) DispatchVideoFinish(fullscreen ? std::string() : id);
+        } else ++it;
     }
+}
+
+// setonvideofinish dispatch (core VideoFinishHandler): a per-layer handler
+// wins, otherwise a layer finish falls back to the global (fullscreen)
+// handler. "handler" names a Lua global fn(e, attrs) when one exists (the
+// framework callback convention); otherwise it is treated as core's in-place
+// handler tag name. file/label drive the runner's jump/call hooks, with
+// call=1 selecting Call and everything else Jump.
+bool LuaEngine::DispatchVideoFinish(const std::string &layer_id) {
+    if (!L_) return false;
+    auto it = videofinish_.find(layer_id);
+    if (!layer_id.empty() && it == videofinish_.end())
+        it = videofinish_.find("");
+    if (it == videofinish_.end()) return false;
+    const VideoFinishHandler handler = it->second; // callback may re-register
+    std::vector<std::pair<std::string, std::string>> attrs = handler.attrs;
+    if (!layer_id.empty()) {
+        bool replaced = false;
+        for (auto &kv : attrs)
+            if (kv.first == "id") { kv.second = layer_id; replaced = true; }
+        if (!replaced) attrs.emplace_back("id", layer_id);
+    }
+    if (!handler.handler.empty()) {
+        if (PushGlobalFn(handler.handler, true)) {
+            lua_pop(L_, 1); // PushGlobalFn left the function on the stack
+            CallEvent(handler.handler, attrs, false);
+        } else {
+            DispatchTag(handler.handler, attrs);
+        }
+    }
+    if (!handler.file.empty() || !handler.label.empty()) {
+        const std::string file = ResolvePackPath(handler.file);
+        if (handler.call) {
+            if (call_handler_) call_handler_(file, handler.label);
+        } else {
+            if (jump_handler_) jump_handler_(file, handler.label);
+        }
+    }
+    return true;
 }
 
 // E-mote layers never auto-expire (the model's base motion keeps animating);
@@ -2289,17 +2690,55 @@ void LuaEngine::SetSaveDir(const std::string &dir) {
     sysvals_["savepath"] = dir;
     if (compositor_) compositor_->SetSaveDirectory(dir);
 }
+bool LuaEngine::SaveReadHistory() {
+    if (save_dir_.empty()) return false;
+    const auto path = SavePath(save_dir_, "aread_compat.dat");
+    if (path.empty()) return false;
+    std::vector<uint8_t> bytes;
+    if (!read_history_.Encode(bytes) || !WriteSaveFile(path, bytes)) {
+        Log(kLogError, "save: cannot write read history " + path);
+        return false;
+    }
+    read_history_dirty_ = false;
+    return true;
+}
+
+void LuaEngine::LoadReadHistory() {
+    read_history_.Clear();
+    read_history_dirty_ = false;
+    if (save_dir_.empty()) return;
+    const auto path = SavePath(save_dir_, "aread_compat.dat");
+    if (path.empty()) return;
+    std::vector<uint8_t> bytes;
+    if (!ReadSaveFile(path, bytes)) {
+        std::error_code ec;
+        if (std::filesystem::exists(path, ec) || ec) {
+            Log(kLogWarn, "save: cannot read read history " + path);
+        }
+        return;
+    }
+    ReadHistory next;
+    if (!ReadHistory::Decode(bytes, next)) {
+        Log(kLogWarn, "save: invalid read history " + path + "; starting empty");
+        return;
+    }
+    read_history_ = std::move(next);
+}
+
 bool LuaEngine::SaveSystemData() {
     VariableBank items;for(const auto& kv:vars_)if(kv.first.rfind("t.",0)!=0)items.insert(kv);
     std::vector<uint8_t> bytes;const auto path=SavePath(save_dir_,"system.dat");
     if(!EncodeVariableBank(items,false,bytes) || !WriteSaveFile(path,bytes)) {
         Log(kLogError,"save: cannot write system bank "+path);return false;
     }
+    if (read_history_dirty_ && !SaveReadHistory()) return false;
     return true;
 }
 void LuaEngine::LoadSystemData() {
+    LoadReadHistory();
     VariableBank next;std::vector<uint8_t> bytes;const auto path=SavePath(save_dir_,"system.dat");
     std::string error,source=path;
+    std::map<std::string,std::vector<uint32_t>> native_read_lines;
     if(ReadSaveFile(path,bytes)) {
         if(!DecodeVariableBank(bytes,false,next)) {Log(kLogError,"save: invalid system bank "+path);return;}
     } else {
@@ -2312,10 +2751,48 @@ void LuaEngine::LoadSystemData() {
         NativeGlobals globals;
         if(!DecodeNativeGlobals(bytes,globals,error)) {Log(kLogError,"save: invalid native globals: "+error);return;}
         next=std::move(globals.variables);
-        // Read-line sets are decoded but not applied until native read/skip
-        // tracking is implemented. The original BOWG remains untouched.
+        native_read_lines=std::move(globals.read_lines);
     }
     if(!ValidateBankGraphs(L_,next,error)) {Log(kLogError,"save: invalid global graph: "+error);return;}
+    // BOWG field 1 stores 0-based native node indices. Merge only after the
+    // variable graph validates, only when no compatibility history already
+    // exists, and map each node through the compiled .asb line table. Text
+    // .iet scripts and mismatched ids are skipped by ImportNative. The
+    // original saveg.dat is never modified.
+    if(!native_read_lines.empty() && packs_) {
+        const std::string compat_history=SavePath(save_dir_,"aread_compat.dat");
+        std::error_code history_ec;
+        const bool have_compat_history=!compat_history.empty() &&
+            (std::filesystem::exists(compat_history,history_ec) || history_ec);
+        if(!have_compat_history) {
+            std::map<std::string,AsbScript> parsed_cache;
+            std::set<std::string> failed_scripts;
+            ReadHistory::Resolver resolver=[&](const std::string& script,uint32_t node)->uint32_t {
+                if(failed_scripts.count(script)) return 0;
+                auto it=parsed_cache.find(script);
+                if(it==parsed_cache.end()) {
+                    std::vector<uint8_t> script_bytes;
+                    AsbScript parsed;
+                    if(!packs_->Read(script,script_bytes) || !ParseAsb(script_bytes,&parsed)) {
+                        failed_scripts.insert(script);
+                        return 0;
+                    }
+                    it=parsed_cache.emplace(script,std::move(parsed)).first;
+                }
+                if(node>=it->second.lines.size()) return 0;
+                const auto& line=it->second.lines[node];
+                if(line.is_label || line.lineno<=0) return 0;
+                return static_cast<uint32_t>(line.lineno);
+            };
+            ImportStats imported;
+            read_history_.ImportNative(native_read_lines,resolver,&imported);
+            if(imported.applied>0) read_history_dirty_=true;
+            Log(kLogInfo,"save: native read-history import applied="+std::to_string(imported.applied)+
+                " duplicates="+std::to_string(imported.duplicates)+
+                " skipped_scripts="+std::to_string(imported.skipped_scripts)+
+                " skipped_lines="+std::to_string(imported.skipped_lines));
+        }
+    }
     const bool repaired=RepairCompatibilitySaveDates(L_,next,save_dir_);
     for(auto& kv:next)vars_[kv.first]=std::move(kv.second);
     if(repaired) {Log(kLogInfo,"save: recovered empty compatibility-slot dates from file times");SaveSystemData();}
@@ -2325,7 +2802,7 @@ bool LuaEngine::SaveSnapshot(const std::string& file) {
     const auto path=SavePath(save_dir_,file);
     const auto handler=event_handlers_.find("onSave");
     if(path.empty() || path==SavePath(save_dir_,"system.dat") || path==SavePath(save_dir_,"saveg.dat") ||
-       saving_) {
+       path==SavePath(save_dir_,"aread_compat.dat") || saving_) {
         Log(kLogError,"save: checkpoint needs a valid slot");return false;
     }
     // Legacy IET games issue [save file=...] without an onSave callback.
@@ -2354,6 +2831,23 @@ bool LuaEngine::SaveSnapshot(const std::string& file) {
         command.attrs["type"]=event.first;
         command.attrs["mode"]=entry.enabled?"enable":"disable";
         checkpoint.scene.push_back(std::move(command));
+    }
+    // Native backlog history belongs to the runtime checkpoint; the open
+    // page is rebuilt by onLoad and is deliberately not serialized.
+    for(const auto& page:backlog_pages_)
+        checkpoint.backlog.pages.push_back({page.tags,page.font});
+    checkpoint.backlog.write_backlog=write_backlog_;
+    checkpoint.backlog.backlog_allowed=backlog_allowed_;
+    checkpoint.backlog.backlog_include_font=backlog_include_font_;
+    if(sounds_) {
+        AudioChannels::ChannelSnapshot bgm;
+        if(sounds_->SnapshotChannel("bgm",bgm)) {
+            checkpoint.audio.has_bgm=true;
+            checkpoint.audio.bgm.file=bgm.file;
+            checkpoint.audio.bgm.loop=bgm.loop;
+            checkpoint.audio.bgm.gain=bgm.gain;
+            checkpoint.audio.bgm.pan=bgm.pan;
+        }
     }
     std::vector<uint8_t> bytes;
     if(!EncodeCheckpointV2(checkpoint,bytes,error) || !WriteSaveFile(path,bytes)) {
@@ -2408,9 +2902,18 @@ bool LuaEngine::LoadSnapshot(const std::string& file) {
             if(prefix!="g." && prefix!="s." && prefix!="t.")vars_[v.first]=std::move(v.second);
         }
         advance(LoadPhase::RestoreData);
-        tag_queue_.clear();SuspendWait();SetAutoMode(false);
+        tag_queue_.clear();SuspendWait();ResetControlModesForLoad();
+        page_tags_.clear();backlog_pages_.clear();
+        for(const auto& page:checkpoint.backlog.pages)
+            backlog_pages_.push_back({page.tags,page.font});
+        write_backlog_=checkpoint.backlog.write_backlog;
+        backlog_allowed_=checkpoint.backlog.backlog_allowed;
+        backlog_include_font_=checkpoint.backlog.backlog_include_font;
+        page_has_text_ = page_has_gated_read_ = page_was_read_ = page_has_choice_ = false;
+        last_print_valid_ = false;
         save_image_={};
         videos_.clear();emotes_.clear();if(audio_)audio_->StopAll();if(sounds_)sounds_->Reset();
+        voice_channels_.clear();
         onsoundfinish_.clear();pending_click_=false;drag_id_.clear();lyevents_.clear();
         if(script_runner_)script_runner_->DiscardFlow();
         ClearVarScopes();
@@ -2426,6 +2929,25 @@ bool LuaEngine::LoadSnapshot(const std::string& file) {
             StoreLyevent(command.attrs.at("id"),{command.attrs.begin(),command.attrs.end()});
         }
         advance(LoadPhase::RebuildDerived);
+        // Restore BGM before onLoad so the framework sees an existing channel
+        // and remains authoritative for later stop/fade/replacement. SE and
+        // voice are script-owned and deliberately not persisted.
+        if(checkpoint.audio.has_bgm && sounds_) {
+            const auto& bgm=checkpoint.audio.bgm;
+            // The checkpoint stores the effective target gain of the saved
+            // session. Recover the unscaled script target so later volume
+            // setters rescale from the same base; default volumes (1.0) make
+            // this byte-identical to the legacy restore value.
+            const double mul=ChannelVolumeMultiplier("bgm");
+            const int saved=std::clamp(bgm.gain,0,1000);
+            const int base=mul>0.0 ? static_cast<int>(std::lround(saved/mul)) : saved;
+            if(!sounds_->Play("bgm",bgm.file,bgm.loop,ScaleGain(base,mul),0,NowMs(),false)) {
+                Log(kLogWarn,"load: BGM restore failed: "+bgm.file);
+            } else {
+                channel_base_gain_["bgm"]=base;
+                if(bgm.pan!=0) sounds_->Pan("bgm",bgm.pan,0,NowMs());
+            }
+        }
         if(have_handler && !CallEvent(handler->second,{{"file",file}},false)) return false;
         Log(kLogInfo,"load: v2 checkpoint restored"+std::string(have_handler?" via onLoad":"")+": "+file+
             " layers="+std::to_string(checkpoint.scene.size()));
@@ -2453,9 +2975,16 @@ bool LuaEngine::LoadSnapshot(const std::string& file) {
         if(prefix!="g." && prefix!="s." && prefix!="t.")vars_[v.first]=std::move(v.second);
     }
     advance(LoadPhase::RestoreData);
-    tag_queue_.clear();SuspendWait();SetAutoMode(false);
+    tag_queue_.clear();SuspendWait();ResetControlModesForLoad();
+    page_tags_.clear();backlog_pages_.clear();
+    write_backlog_=false;
+    backlog_allowed_=true;
+    backlog_include_font_=true;
+    page_has_text_ = page_has_gated_read_ = page_was_read_ = page_has_choice_ = false;
+    last_print_valid_ = false;
     save_image_={};
     videos_.clear();emotes_.clear();if(audio_)audio_->StopAll();if(sounds_)sounds_->Reset();
+    voice_channels_.clear();
     onsoundfinish_.clear();pending_click_=false;drag_id_.clear();lyevents_.clear();
     if(script_runner_)script_runner_->DiscardFlow();
     ClearVarScopes();
@@ -2558,6 +3087,97 @@ int LuaEngine::l_setFlickSensitivity(lua_State *L) {
     if (self && lua_isnumber(L, 2))
         self->flick_sensitivity_ = static_cast<float>(lua_tonumber(L, 2));
     return 0;
+}
+
+// e:setMasterVolume(v) / setBgmVolume(v) / setSeVolume(v) / setVoiceVolume(v).
+// Core stores these as independent 0..1 group gains; a non-finite argument is
+// treated as silence so it can never poison a gain computation.
+int LuaEngine::l_setMasterVolume(lua_State *L) {
+    auto *self = Self(L);
+    if (self) self->SetAudioVolume(0, luaL_checknumber(L, 2));
+    return 0;
+}
+int LuaEngine::l_setBgmVolume(lua_State *L) {
+    auto *self = Self(L);
+    if (self) self->SetAudioVolume(1, luaL_checknumber(L, 2));
+    return 0;
+}
+int LuaEngine::l_setSeVolume(lua_State *L) {
+    auto *self = Self(L);
+    if (self) self->SetAudioVolume(2, luaL_checknumber(L, 2));
+    return 0;
+}
+int LuaEngine::l_setVoiceVolume(lua_State *L) {
+    auto *self = Self(L);
+    if (self) self->SetAudioVolume(3, luaL_checknumber(L, 2));
+    return 0;
+}
+
+// e:exit() — the Lua-facing spelling of the [exit] tag. The host loop already
+// polls ConsumeExitRequest, so this is the same safe quit path.
+int LuaEngine::l_exit(lua_State *L) {
+    auto *self = Self(L);
+    if (self) self->RequestExit();
+    return 0;
+}
+
+// e:restoreFontCache(path) — drop the compositor's glyph atlas/pages and
+// cached font faces (glyph quads/layouts referencing them are cleared too).
+// The path is diagnostic only in compat; without a compositor there is no
+// cache to invalidate and the request is logged once per path instead.
+int LuaEngine::l_restoreFontCache(lua_State *L) {
+    auto *self = Self(L);
+    if (!self) return 0;
+    const char *path = luaL_optstring(L, 2, "");
+    const std::string requested = path ? path : "";
+    if (self->compositor_) {
+        self->compositor_->InvalidateFontCache();
+        if (self->restore_font_cache_logged_.insert(requested).second)
+            Log(kLogInfo, "restoreFontCache: invalidated font/glyph cache (" +
+                              requested + ")");
+    } else if (self->restore_font_cache_logged_.insert(requested).second) {
+        Log(kLogInfo, "restoreFontCache: requested " + requested +
+                          " (no compositor attached; nothing to invalidate)");
+    }
+    return 0;
+}
+
+void LuaEngine::SetAudioVolume(int kind, double value) {
+    if (!std::isfinite(value)) value = 0.0;
+    value = std::clamp(value, 0.0, 1.0);
+    double *slot = kind == 0 ? &master_volume_
+                  : kind == 1 ? &bgm_volume_
+                  : kind == 2 ? &se_volume_
+                              : &voice_volume_;
+    if (*slot == value) return;
+    *slot = value;
+    ReapplyChannelVolumes();
+}
+
+double LuaEngine::ChannelVolumeMultiplier(const std::string &channel) const {
+    // "bgm" is the BGM channel in this engine even when a tag names it
+    // explicitly; every other logical channel is SE unless the latest
+    // playback tag classified it as voice (voice/voplay/vbplay).
+    if (channel == "bgm") return master_volume_ * bgm_volume_;
+    const auto it = voice_channels_.find(channel);
+    const bool voice = it != voice_channels_.end() && it->second;
+    return master_volume_ * (voice ? voice_volume_ : se_volume_);
+}
+
+int LuaEngine::ScaleGain(int gain, double multiplier) const {
+    const long scaled = std::lround(static_cast<double>(gain) * multiplier);
+    return static_cast<int>(std::clamp<long>(scaled, 0, 1000));
+}
+
+void LuaEngine::ReapplyChannelVolumes() {
+    if (!sounds_) return;
+    const double now = NowMs();
+    for (const auto &kv : channel_base_gain_) {
+        if (!sounds_->IsPlaying(kv.first)) continue;
+        sounds_->Fade(kv.first,
+                      ScaleGain(kv.second, ChannelVolumeMultiplier(kv.first)),
+                      0, now);
+    }
 }
 
 // e:getScriptBlock() — describes the running script block. The framework uses
@@ -2835,6 +3455,33 @@ bool LuaEngine::DispatchTag(const std::string &tag,
                             const std::vector<std::pair<std::string, std::string>> &attrs,
                             bool apply_filter) {
     if (!L_) return false;
+    if (apply_filter && tag == "print" && script_runner_) {
+        bool has_data = false;
+        for (const auto &kv : attrs) {
+            if (kv.first == "data" && !kv.second.empty()) {
+                has_data = true;
+                break;
+            }
+        }
+        if (has_data) {
+            std::string src_script;
+            uint32_t src_pos = 0;
+            if (script_runner_->CurrentDispatchSource(src_script, src_pos)) {
+                bool was_read = false;
+                if (last_print_valid_ && last_print_script_ == src_script &&
+                    last_print_pos_ == src_pos) {
+                    was_read = last_print_was_read_;
+                } else {
+                    was_read = read_history_.Contains(src_script, src_pos);
+                    last_print_script_ = src_script;
+                    last_print_pos_ = src_pos;
+                    last_print_was_read_ = was_read;
+                    last_print_valid_ = true;
+                }
+                sysvals_["status.alreadyread"] = was_read ? "1" : "0";
+            }
+        }
+    }
     std::string replacement;
     if (apply_filter) {
         const int filtered = FilterTag(tag, attrs, &replacement);

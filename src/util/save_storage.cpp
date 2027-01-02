@@ -5,6 +5,12 @@
 #include <filesystem>
 #include <fstream>
 #include <zlib.h>
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 #if !defined(_WIN32)
 #include <fcntl.h>
 #include <unistd.h>
@@ -14,14 +20,14 @@ namespace artc {
 namespace {constexpr size_t max_bytes=64*1024*1024;}
 std::string SavePath(const std::string& directory,const std::string& file) {
     if(directory.empty()||file.empty())return {};
-    const auto base=std::filesystem::path(directory).lexically_normal();
-    const auto path=(base/std::filesystem::path(file)).lexically_normal();
+    const auto base=std::filesystem::u8path(directory).lexically_normal();
+    const auto path=(base/std::filesystem::u8path(file)).lexically_normal();
     const auto relative=path.lexically_relative(base);
     if(relative.empty() || relative=="." || *relative.begin()=="..")return {};
-    return path.string();
+    return path.generic_u8string();
 }
 bool ReadSaveFile(const std::string& path,std::vector<uint8_t>& out) {
-    std::ifstream in(path,std::ios::binary|std::ios::ate);
+    std::ifstream in(std::filesystem::u8path(path),std::ios::binary|std::ios::ate);
     if(!in || in.tellg()<0 || in.tellg()>max_bytes)return false;
     std::vector<uint8_t> next(static_cast<size_t>(in.tellg()));in.seekg(0);
     if(!next.empty() && !in.read(reinterpret_cast<char*>(next.data()),next.size()))return false;
@@ -32,6 +38,8 @@ bool WriteSaveFile(const std::string& path,const std::vector<uint8_t>& bytes) {
     static std::atomic<uint64_t> serial{0};
     const auto tmp=path+".tmp."+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())+
         "."+std::to_string(++serial);
+    const auto target_path=std::filesystem::u8path(path);
+    const auto tmp_path=std::filesystem::u8path(tmp);
     bool ok=false;
 #if !defined(_WIN32)
     const int fd=open(tmp.c_str(),O_CREAT|O_EXCL|O_WRONLY,0600);
@@ -45,11 +53,15 @@ bool WriteSaveFile(const std::string& path,const std::vector<uint8_t>& bytes) {
     ok=done==bytes.size() && fsync(fd)==0;
     if(close(fd)!=0)ok=false;
 #else
-    {std::ofstream out(std::filesystem::path(tmp),std::ios::binary|std::ios::trunc);
+    {std::ofstream out(tmp_path,std::ios::binary|std::ios::trunc);
      if(out){out.write(reinterpret_cast<const char*>(bytes.data()),bytes.size());out.flush();ok=bool(out);}}
+    if(ok){ok=MoveFileExW(tmp_path.wstring().c_str(),target_path.wstring().c_str(),
+                          MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)!=0;}
 #endif
-    if(ok)ok=std::rename(tmp.c_str(),path.c_str())==0;
-    if(!ok)std::remove(tmp.c_str());
+#if !defined(_WIN32)
+    if(ok)ok=std::rename(tmp_path.c_str(),target_path.c_str())==0;
+#endif
+    if(!ok){std::error_code ec;std::filesystem::remove(tmp_path,ec);}
     return ok;
 }
 bool EncodeVariableBank(const VariableBank& vars,bool checkpoint,std::vector<uint8_t>& out) {

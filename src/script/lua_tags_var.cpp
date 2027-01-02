@@ -6,6 +6,7 @@
 // mirrors the ini DEBUG_MODE / DEBUG_LEVEL globals.
 #include "script/lua_engine.h"
 #include "render/compositor.h"
+#include "audio/audio_channels.h"
 #include "log/logger.h"
 #include "util/save_storage.h"
 #include <cmath>
@@ -141,12 +142,116 @@ bool LuaEngine::TagVarRaw(lua_State *L) {
                     {"hour",date.tm_hour},{"minute",date.tm_min},{"second",date.tm_sec}})
                     vars_[prefix+field.first]=std::to_string(field.second);
             } else Log(kLogError,"date: local wall clock conversion failed");
-        } else if (std::string(sys) == "get_message_layer_height") {
-            // Framework query (msg/ui.lua uihelp_over): the message
-            // layer's content height after font layout — used to center
-            // UI help text vertically. We approximate with the height of
-            // the most recent `font` tag.
-            vars_[name] = std::to_string(msg_layer_height_);
+        } else if (S == "get_backlog_size") {
+            vars_[name] = std::to_string(backlog_pages_.size());
+        } else if (S == "get_backlog_tags") {
+            const long long requested = std::strtoll(rfield("page").c_str(), nullptr, 0);
+            const bool allfont = field("allfont") == "1" ||
+                                 field("allfont") == "true" ||
+                                 field("allfont") == "on";
+            std::vector<std::string> tags;
+            if (requested >= 0 &&
+                static_cast<size_t>(requested) < backlog_pages_.size()) {
+                const auto &page = backlog_pages_[static_cast<size_t>(requested)];
+                tags = page.tags;
+                if (allfont && !page.font.empty())
+                    tags.insert(tags.begin(), page.font);
+            }
+            SetPseudoArray(name, tags);
+        } else if (S == "get_message_tags") {
+            std::string id = field("id");
+            if (id.empty()) id = msg_layer_;
+            const bool allfont = field("allfont") == "1" ||
+                                 field("allfont") == "true" ||
+                                 field("allfont") == "on";
+            std::vector<std::string> tags;
+            auto page = page_tags_.find(id);
+            if (page != page_tags_.end()) tags = page->second;
+            if (allfont) {
+                auto fit = font_of_.find(id);
+                if (fit != font_of_.end()) {
+                    const std::string font = FontTagToken(fit->second);
+                    if (!font.empty()) tags.insert(tags.begin(), font);
+                }
+            }
+            SetPseudoArray(name, tags);
+        } else if (S == "get_sound_info") {
+            // Core var/get_sound_info.md shape. The snapshot is the channels'
+            // current target values (not mid-fade interpolation); gain is the
+            // effective target after e:set*Volume scaling, pan is -1000..1000.
+            const std::string nm(name);
+            if (!sounds_) {
+                // No audio host: core's conservative fallback ("nothing is
+                // playing") is a bare 0 at the requested name.
+                vars_[nm] = "0";
+            } else {
+                const std::string id = rfield("id");
+                if (!id.empty()) {
+                    AudioChannels::ChannelSnapshot snap;
+                    // BGM is not part of the non-BGM channel query space.
+                    if (id != "bgm" && sounds_->SnapshotChannel(id, snap)) {
+                        vars_[nm + ".playing"] = "1";
+                        vars_[nm + ".gain"] = std::to_string(snap.gain);
+                        vars_[nm + ".pan"] = std::to_string(snap.pan);
+                    } else {
+                        // Documented absent-id shape: only name.playing=0.
+                        vars_[nm + ".playing"] = "0";
+                    }
+                } else {
+                    AudioChannels::ChannelSnapshot bgm;
+                    if (sounds_->SnapshotChannel("bgm", bgm)) {
+                        vars_[nm + ".playing"] = "1";
+                        vars_[nm + ".gain"] = std::to_string(bgm.gain);
+                        vars_[nm + ".pan"] = std::to_string(bgm.pan);
+                    } else {
+                        // BGM stopped/missing: playing=0, gain=1000, pan=0.
+                        vars_[nm + ".playing"] = "0";
+                        vars_[nm + ".gain"] = "1000";
+                        vars_[nm + ".pan"] = "0";
+                    }
+                    int index = 0;
+                    for (const auto &ch : sounds_->ActiveChannels()) {
+                        if (ch.channel == "bgm") continue;
+                        const std::string prefix =
+                            nm + "." + std::to_string(index);
+                        vars_[prefix + ".id"] = ch.channel;
+                        vars_[prefix + ".playing"] = "1";
+                        vars_[prefix + ".gain"] = std::to_string(ch.gain);
+                        vars_[prefix + ".pan"] = std::to_string(ch.pan);
+                        ++index;
+                    }
+                    vars_[nm + ".size"] = std::to_string(index);
+                }
+            }
+        } else if (S == "get_message_layer_width" ||
+                   S == "get_message_layer_height" ||
+                   S == "get_message_layer_line_width") {
+            // Core's message-layer metrics: overall width / height / last line
+            // width of the current message layer's real text layout. The GL
+            // compositor owns the layout; headless hosts have no rasterizer
+            // and report invalid, so the height keeps the legacy font-tag
+            // approximation while width/line width stay unset (0).
+            TextMetrics metrics;
+            const bool measured =
+                compositor_ && !msg_layer_.empty() &&
+                compositor_->TextMetricsForLayer(msg_layer_, &metrics) &&
+                metrics.valid;
+            if (S == "get_message_layer_width") {
+                vars_[name] = measured
+                                  ? std::to_string(static_cast<int>(
+                                        std::lround(metrics.width)))
+                                  : "0";
+            } else if (S == "get_message_layer_height") {
+                vars_[name] = measured
+                                  ? std::to_string(static_cast<int>(
+                                        std::lround(metrics.height)))
+                                  : std::to_string(msg_layer_height_);
+            } else {
+                vars_[name] = measured
+                                  ? std::to_string(static_cast<int>(
+                                        std::lround(metrics.line_width)))
+                                  : "0";
+            }
         } else if (std::string(sys) == "get_layer_info") {
             // slider_dragX reads the pinned layer's stored left to derive
             // the drag percentage — return the raw stored offsets.
@@ -242,6 +347,21 @@ bool LuaEngine::TagDebugRaw(lua_State *L) {
     lua_pop(L, 2);
     Log(kLogInfo, "debug tag: mode=" + std::to_string(debug_mode_) +
                       " level=" + std::to_string(debug_level_));
+    return true;
+}
+
+// [debugprint level=N data=...] — core gates script diagnostics on the
+// [debug] configuration (mode != 0 and level <= configured level) and logs
+// the payload at info level. With the default mode 0 nothing is emitted;
+// the tag is still consumed so it never becomes an unknown-native-tag WARN.
+bool LuaEngine::TagDebugPrint(const std::string &tag, TagAttrs &m) {
+    (void)tag;
+    int level = 0;
+    if (const auto it = m.find("level"); it != m.end())
+        level = std::atoi(it->second.c_str());
+    const std::string data = m.count("data") ? m.at("data") : std::string();
+    if (debug_mode_ != 0 && level <= debug_level_)
+        Log(kLogInfo, "[debugprint] " + data);
     return true;
 }
 

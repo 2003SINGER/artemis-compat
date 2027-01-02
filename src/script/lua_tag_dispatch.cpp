@@ -75,6 +75,9 @@ LuaEngine::RawTagTable() {
         {"lyrename", &LuaEngine::TagLyrenameRaw},
         {"allsoundstop", &LuaEngine::TagAllSoundStopRaw},
         {"debug", &LuaEngine::TagDebugRaw},
+        // [exkey] reads 0..9 attrs straight from the table: numeric Lua keys
+        // are dropped by the shared string-only attr map.
+        {"exkey", &LuaEngine::TagExkeyRaw},
     };
     return k;
 }
@@ -82,9 +85,11 @@ LuaEngine::RawTagTable() {
 const std::unordered_map<std::string, LuaEngine::TagHandler> &
 LuaEngine::TagTable() {
     static const std::unordered_map<std::string, LuaEngine::TagHandler> k = {
-        // input / auto-mode
+        // input / auto-mode / skip
         {"automode", &LuaEngine::TagAutoMode},
-        {"exec", &LuaEngine::TagExecAutoMode},
+        {"skip", &LuaEngine::TagSkip},
+        {"alreadyread", &LuaEngine::TagAlreadyRead},
+        {"exec", &LuaEngine::TagExec},
         {"setonautomodein", &LuaEngine::TagAutoModeEvent},
         {"setonautomodeout", &LuaEngine::TagAutoModeEvent},
         {"delonautomodein", &LuaEngine::TagAutoModeEvent},
@@ -98,11 +103,14 @@ LuaEngine::TagTable() {
         {"@", &LuaEngine::TagClickWait},
         {"p", &LuaEngine::TagClickWait},
         {"clickwait", &LuaEngine::TagClickWait},
+        {"autosave", &LuaEngine::TagAutoSave},
         {"calllua", &LuaEngine::TagCallLua},
         {"setonpush", &LuaEngine::TagSetOnPush},
         {"delonpush", &LuaEngine::TagSetOnPush},
         {"setonsoundfinish", &LuaEngine::TagSoundFinish},
         {"delonsoundfinish", &LuaEngine::TagSoundFinish},
+        {"setonvideofinish", &LuaEngine::TagVideoFinish},
+        {"delonvideofinish", &LuaEngine::TagVideoFinish},
         // navigation / wait / system save
         {"video", &LuaEngine::TagVideo},
         {"wait", &LuaEngine::TagWait},
@@ -113,10 +121,15 @@ LuaEngine::TagTable() {
         {"reset", &LuaEngine::TagReset},
         {"exit", &LuaEngine::TagExit},
         {"save", &LuaEngine::TagSave},
+        {"syssave", &LuaEngine::TagSysSave},
         {"load", &LuaEngine::TagLoad},
         {"takess", &LuaEngine::TagTakeSs},
         {"savess", &LuaEngine::TagSaveSs},
         {"wt", &LuaEngine::TagWt},
+        // [wt0] is core's Generic0: an ordinary click wait (role-0 advance
+        // keys/click), not the tween wait [wt] performs in compat.
+        {"wt0", &LuaEngine::TagClickWait},
+        {"gotitle", &LuaEngine::TagGoTitle},
         // audio: one handler computes the shared channel/time/gain params
         {"splay", &LuaEngine::TagAudio},        {"sxfade", &LuaEngine::TagAudio},
         {"sstop", &LuaEngine::TagAudio},         {"sfade", &LuaEngine::TagAudio},
@@ -124,7 +137,11 @@ LuaEngine::TagTable() {
         {"voplay", &LuaEngine::TagAudio},        {"vbplay", &LuaEngine::TagAudio},
         {"bplay", &LuaEngine::TagAudio},         {"s2play", &LuaEngine::TagAudio},
         {"sestop", &LuaEngine::TagAudio},        {"sefade", &LuaEngine::TagAudio},
-        {"sepan", &LuaEngine::TagAudio},
+        {"sepan", &LuaEngine::TagAudio},         {"vstop", &LuaEngine::TagAudio},
+        {"vfade", &LuaEngine::TagAudio},         {"vpan", &LuaEngine::TagAudio},
+        {"sfadein", &LuaEngine::TagAudio},       {"sfadeout", &LuaEngine::TagAudio},
+        {"sefadein", &LuaEngine::TagAudio},      {"sefadeout", &LuaEngine::TagAudio},
+        {"voice", &LuaEngine::TagAudio},         {"/voice", &LuaEngine::TagAudio},
         // layers / transitions
         {"lyshader", &LuaEngine::TagLyShader},
         {"lyevent", &LuaEngine::TagLyEvent},
@@ -142,17 +159,28 @@ LuaEngine::TagTable() {
         {"uitrans", &LuaEngine::TagUiTrans},
         {"lydrag", &LuaEngine::TagLyDrag},
         {"hide", &LuaEngine::TagHide},
+        {"avoid", &LuaEngine::TagAvoid},
         // Recognized engine-informational / config tags: the framework owns
         // their UI, so store nothing and let the script continue instead of
         // dispatching them as unknown.
         {"scein", &LuaEngine::TagNoOp},          {"sceout", &LuaEngine::TagNoOp},
-        {"backlog", &LuaEngine::TagNoOp},         {"alreadyread", &LuaEngine::TagNoOp},
-        {"writebacklog", &LuaEngine::TagNoOp},   {"rclick", &LuaEngine::TagNoOp},
+        {"backlog", &LuaEngine::TagBacklog},
+        {"writebacklog", &LuaEngine::TagWriteBacklog},
+        {"rclick", &LuaEngine::TagNoOp},
         {"sysshow", &LuaEngine::TagNoOp},         {"syshide", &LuaEngine::TagNoOp},
         {"loadmask", &LuaEngine::TagNoOp},        {"alldelete", &LuaEngine::TagNoOp},
-        {"repeatedly", &LuaEngine::TagNoOp},      {"autoskip_disable", &LuaEngine::TagNoOp},
+        {"autoskip_disable", &LuaEngine::TagAutoSkipDisable},
+        {"repeatedly", &LuaEngine::TagNoOp},
         {"macroadd", &LuaEngine::TagNoOp},        {"macrodel", &LuaEngine::TagNoOp},
         {"loading", &LuaEngine::TagNoOp},         {"saving", &LuaEngine::TagNoOp},
+        // Platform/legacy UI no-ops: logged once so they are auditable.
+        {"slider", &LuaEngine::TagPlatformNoOp},
+        {"statusbar", &LuaEngine::TagPlatformNoOp},
+        // Host-UI / filesystem / debug helpers.
+        {"caption", &LuaEngine::TagCaption},
+        {"mouse", &LuaEngine::TagMouse},
+        {"file", &LuaEngine::TagFile},
+        {"debugprint", &LuaEngine::TagDebugPrint},
         // message-layer text pipeline
         {"fontdefault", &LuaEngine::TagFontDefault},
         {"fontinit", &LuaEngine::TagFontInit},
@@ -174,11 +202,53 @@ LuaEngine::TagTable() {
         // Note: "font" is here too — the raw stage only records the height
         // and falls through, the common path then runs the full handler.
         {"font", &LuaEngine::TagFont},
+        // Real scripts spell the closing tag "/font"; compat already had the
+        // handler under the font_close name, so this is a pure alias.
+        {"/font", &LuaEngine::TagFontClose},
     };
     return k;
 }
 
-// e:tag{ "tagname", key=value, ... } — M0: log + implement `var` and `debug`.
+// True when the framework tag-filter table (e:setTagFilter(tags)) registers a
+// function for `tag` — core resolves nested names like tags.msgon by walking
+// dotted table keys. Such tags are framework handlers, not unknown natives.
+bool LuaEngine::TagFilterHandles(const std::string &tag) {
+    if (tag.empty() || tag_filter_ref_ < 0 || !L_) return false;
+    lua_rawgeti(L_, LUA_REGISTRYINDEX, tag_filter_ref_);
+    bool handled = false;
+    if (lua_istable(L_, -1)) {
+        handled = true;
+        size_t start = 0;
+        for (;;) {
+            const size_t dot = tag.find('.', start);
+            const std::string part =
+                tag.substr(start, dot == std::string::npos ? std::string::npos : dot - start);
+            lua_getfield(L_, -1, part.c_str());
+            lua_remove(L_, -2);
+            if (dot == std::string::npos) {
+                handled = lua_isfunction(L_, -1);
+                break;
+            }
+            if (!lua_istable(L_, -1)) {
+                handled = false;
+                break;
+            }
+            start = dot + 1;
+        }
+    }
+    lua_pop(L_, 1);
+    return handled;
+}
+
+// One WARN per genuinely unclaimed native tag name. Startup/regression noise
+// stays bounded because every occurrence after the first is silent.
+void LuaEngine::ReportUnknownTag(const std::string &tag) {
+    if (tag.empty()) return;
+    if (unknown_tags_.insert(tag).second)
+        Log(kLogWarn, "unknown native tag: " + tag);
+}
+
+// e:tag{ "tagname", key=value, ... } — native tag dispatcher.
 int LuaEngine::l_tag(lua_State *L) {
     LuaEngine *self = Self(L);
     if (!self || !lua_istable(L, 2)) return 0;
@@ -191,13 +261,17 @@ int LuaEngine::l_tag(lua_State *L) {
 
     // Stage 1: raw-table handlers (attrs read straight off the Lua table).
     const auto raw = RawTagTable().find(tagname);
-    if (raw != RawTagTable().end() && (self->*(raw->second))(L)) return 0;
+    const bool raw_known = raw != RawTagTable().end();
+    if (raw_known && (self->*(raw->second))(L)) return 0;
 
     // Stage 2: common path (trace + attr map), exact-name table, then the
     // generic seton*/delon* prefix registry for kinds without dedicated state.
     TagAttrs m = self->TraceAndCollectAttrs(L, tagname);
     const auto it = TagTable().find(tagname);
-    if (it != TagTable().end() && (self->*(it->second))(tagname, m)) return 0;
+    const bool exact_known = it != TagTable().end();
+    if (exact_known && (self->*(it->second))(tagname, m)) return 0;
+    const bool seton_family = tagname.rfind("seton", 0) == 0 ||
+                              tagname.rfind("delon", 0) == 0;
     self->TagGenericSetOn(tagname, m);
 
     // Stage 3: original-engine semantics — a tag matched by neither the
@@ -211,9 +285,15 @@ int LuaEngine::l_tag(lua_State *L) {
         lua_pop(L, 1);
         const std::vector<std::pair<std::string, std::string>> attrs(m.begin(), m.end());
         self->CallEvent(tagname, attrs, false);
-    } else {
-        lua_pop(L, 1);
+        return 0;
     }
+    lua_pop(L, 1);
+    // Audit only tags that are neither a native handler (raw/exact/table
+    // filter), part of the seton*/delon* family, nor a framework Lua global.
+    // A native handler that declined for lack of a gate is still known.
+    if (!raw_known && !exact_known && !seton_family &&
+        !self->TagFilterHandles(tagname))
+        self->ReportUnknownTag(tagname);
     return 0;
 }
 

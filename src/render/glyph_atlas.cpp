@@ -30,9 +30,10 @@ const GlyphAtlas::Entry *GlyphAtlas::Lookup(const stbtt_fontinfo *info,
     }
     ++misses_;
 
-    // ---- rasterize + composite (behavior-identical to the former per-SetText
-    // cell build; each glyph occupies its own padded cell so overlapping
-    // outlines and kerning never reveal neighbouring letters) ----
+    // ---- rasterize coverage (color-free; the compositor's coverage shader
+    // applies the fill/outline colors at draw time). Each glyph occupies its
+    // own padded cell so overlapping outlines and kerning never reveal
+    // neighbouring letters. ----
     int gw = 0, gh = 0, xoff = 0, yoff = 0;
     uint8_t *bmp = stbtt_GetGlyphBitmap(info, key.scale, key.scale, key.glyph,
                                         &gw, &gh, &xoff, &yoff);
@@ -52,7 +53,7 @@ const GlyphAtlas::Entry *GlyphAtlas::Lookup(const stbtt_fontinfo *info,
     for (int y = 0; y < ch; ++y)
         for (int x = 0; x < cw; ++x) {
             const size_t off = static_cast<size_t>(y) * cw + x;
-            const float fill = cov[off] / 255.f;
+            const uint8_t fill_byte = cov[off];    // fill coverage, 0..255
             uint8_t border = 0;
             if (key.outline)
                 for (int oy = -key.outline; oy <= key.outline; ++oy)
@@ -63,15 +64,17 @@ const GlyphAtlas::Entry *GlyphAtlas::Lookup(const stbtt_fontinfo *info,
                             border = std::max(border,
                                               cov[static_cast<size_t>(yy) * cw + xx]);
                     }
-            const float edge = border / 255.f * (1 - fill), alpha = fill + edge;
+            // Edge coverage excludes the fill so the two coverages partition
+            // the alpha: A = fill + edge. With R and G rounded independently
+            // and A rounded from the continuous sum, A == R + G holds exactly
+            // (round(R + x) == R + round(x)); the shader normalizes by A.
+            const float fill = fill_byte / 255.f;
+            const float edge = border / 255.f * (1 - fill);
+            const float alpha = fill + edge;
             if (alpha <= 0) continue;
-            for (int c = 0; c < 3; ++c) {
-                const int shift = (2 - c) * 8;
-                pixels[off * 4 + c] = static_cast<uint8_t>(
-                    (((key.color >> shift) & 255) * fill +
-                     ((key.outline_color >> shift) & 255) * edge) /
-                    alpha);
-            }
+            pixels[off * 4 + 0] = fill_byte;  // R: fill coverage
+            pixels[off * 4 + 1] = static_cast<uint8_t>(std::lround(edge * 255)); // G: outline
+            // B stays 0: no color is stored in the page.
             pixels[off * 4 + 3] = static_cast<uint8_t>(std::lround(alpha * 255));
         }
 

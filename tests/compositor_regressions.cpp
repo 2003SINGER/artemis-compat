@@ -174,6 +174,46 @@ int main() {
         shaders.End(0,effect,ARTC_DEFAULT_FBO,false,1,{{"first",inputs[0]},{"second",inputs[1]}});
         pixel=Pixel();Check(abs(pixel[0]-64)<=1 && pixel[1]==0 && pixel[2]==255,"sampler array elements use distinct texture units");
         glDeleteTextures(2,inputs);
+
+        // Legacy D3D9 FX HLSL is normalized to ESSL and executes on the real
+        // GLES context: sampler_state aliases, globals as uniforms, array
+        // binding, the out COLOR0 entry and the prelude must all work.
+        const std::string legacy=R"(
+texture textureFore;
+sampler samplerFore = sampler_state { texture = <textureFore>; MinFilter = LINEAR; };
+float  alpha;
+float3 colorMultiply;
+float  red;
+float  weights[2];
+void vs(float4 position : POSITION, float2 texCoord0 : TEXCOORD0, out float4 resultPosition : POSITION)
+{
+    resultPosition = position;
+}
+void ps(float2 texCoord0 : TEXCOORD0, float2 texCoord1 : TEXCOORD1, out float4 result : COLOR0)
+{
+    float4 fore = tex2D(samplerFore, texCoord1);
+    result = fore;
+    result.rgb = fore.rgb * red + float3(weights[0], weights[1], 0.0);
+    result.a *= alpha;
+}
+technique technique0 { pass p0 { PixelShader = compile ps_3_0 ps(); } }
+)";
+        Check(shaders.Load("legacy_fx",legacy),"compile legacy D3D9 FX HLSL through the real GLES context");
+        artc::LayerEffect legacy_effect;
+        legacy_effect.Set({{"shader","legacy_fx"},{"red","0.5"},{"weights","0.25,0.125"},{"alpha","1"}});
+        glBindFramebuffer(GL_FRAMEBUFFER,ARTC_DEFAULT_FBO);glClearColor(0,0,1,1);glClear(GL_COLOR_BUFFER_BIT);
+        shaders.Begin(0,32,32,ARTC_DEFAULT_FBO,false);
+        glClearColor(0.5,0,0,0.5);glClear(GL_COLOR_BUFFER_BIT); // premultiplied red
+        Check(shaders.End(0,legacy_effect,ARTC_DEFAULT_FBO,false,1,{}),"execute translated legacy FX uniforms on GLES");
+        pixel=Pixel();
+        Check(abs(pixel[0]-96)<=2 && abs(pixel[1]-16)<=2 && abs(pixel[2]-128)<=2,
+              "legacy FX RGB, array weights and alpha match the built-in reference (not the fallback shader)");
+        // A malformed HLSL source must fail before GL compile and fall back.
+        Check(!shaders.Load("legacy_bad",R"(
+texture textureFore;
+sampler samplerFore = sampler_state { MinFilter = LINEAR; };
+void ps(float2 uv : TEXCOORD0, out float4 result : COLOR0) { result = tex2D(samplerFore, uv); }
+)"),"invalid legacy HLSL is rejected with a translation diagnostic");
         shaders.ReleaseGl();
     }
     artc::Compositor c; c.Init(32,32);
@@ -235,6 +275,28 @@ int main() {
         mask[at+3]=y<4?255:128;
     }
     files.push_back({"mask.tga",mask});
+    // Synthetic RGBA surfaces for [lyc mask=] and [lyedit] pixel semantics.
+    auto rgba_surface=[](int w,int h,std::initializer_list<unsigned> rgba){
+        std::vector<unsigned char> tga(18,0);
+        tga[2]=2; tga[12]=w; tga[14]=h; tga[16]=32; tga[17]=0x28;
+        auto it=rgba.begin();
+        for(int i=0;i<w*h;++i) {
+            const unsigned r=*it++, g=*it++, b=*it++, a=*it++;
+            tga.insert(tga.end(),{static_cast<unsigned char>(b),
+                                  static_cast<unsigned char>(g),
+                                  static_cast<unsigned char>(r),
+                                  static_cast<unsigned char>(a)});
+        }
+        return tga;
+    };
+    files.push_back({"maskbase.tga",rgba_surface(4,1,
+        {255,0,0,255, 0,255,0,255, 0,0,255,255, 255,255,255,128})});
+    files.push_back({"maskgray.tga",rgba_surface(4,1,
+        {255,255,255,0, 128,0,0,255, 0,255,255,255, 255,255,255,30})});
+    files.push_back({"mask2.tga",rgba_surface(2,1,{255,255,255,255, 255,255,255,255})});
+    files.push_back({"editbase.tga",rgba_surface(4,1,
+        {255,0,0,255, 0,255,0,255, 0,0,255,255, 10,20,30,128})});
+    files.push_back({"editoverlay.tga",rgba_surface(1,1,{0,255,0,128})});
 #if defined(ARTC_TEST_MOVIE)
     std::ifstream movie_file(ARTC_TEST_MOVIE,std::ios::binary);
     auto movie=std::make_shared<std::vector<uint8_t>>(std::istreambuf_iterator<char>(movie_file),std::istreambuf_iterator<char>());
@@ -271,11 +333,134 @@ int main() {
         ("artemis-font-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())+".pfs");
     {std::ofstream out(path,std::ios::binary);out.write((char*)pack.data(),pack.size());}
     artc::PackManager packs;Check(packs.OpenChain(path.string(),{0}),"open font pack");
+    // ---- [lyc mask=] / [lyedit] layer image semantics (synthetic only) ----
+    {
+        auto near=[](const std::array<unsigned char,4>& p,int r,int g,int b,int tol=2) {
+            return std::abs(int(p[0])-r)<=tol && std::abs(int(p[1])-g)<=tol &&
+                   std::abs(int(p[2])-b)<=tol;
+        };
+        auto layer_ok=[&](const artc::Compositor& comp,const std::string& id,
+                          const std::string& file) {
+            for(const auto& l:comp.Layers()) if(l.id==id) return l.source_file==file;
+            return false;
+        };
+        artc::Compositor images; images.Init(32,32); images.SetPackManager(&packs);
+        artc::Ini image_ini;
+        artc::LuaEngine image_tags;
+        Check(image_tags.Init(&packs,image_ini,"android",32,32,&images),
+              "image tag engine init");
+        // [lyc mask=]: white keeps alpha, 128 halves it, 0 hides it. The mask's
+        // G/B and alpha channels vary to prove only its red channel is used.
+        Check(image_tags.DoString(
+            "e:tag{'lyc',id='masked',file='maskbase.tga',mask='maskgray.tga'}",
+            "lyc mask tag"), "lyc mask tag runs");
+        Check(layer_ok(images,"masked","maskbase.tga"),"masked layer keeps its base source file");
+        images.Draw();
+        Check(near(At(0,0),255,0,0),"mask white keeps base red opaque (mask alpha ignored)");
+        Check(near(At(1,0),0,128,0),"mask 128 halves base green alpha using the red channel");
+        Check(near(At(2,0),0,0,0),"mask black hides base blue completely");
+        Check(near(At(3,0),128,128,128),"mask composition multiplies the base alpha");
+        // [lyprop mask=""] clears the mask and restores the base texture.
+        Check(image_tags.DoString("e:tag{'lyprop',id='masked',mask=''}","clear lyc mask"),
+              "clear mask tag runs");
+        images.Draw();
+        Check(near(At(2,0),0,0,255),"clearing mask restores the unmasked base image");
+        Check(near(At(1,0),0,255,0),"clearing mask restores full base alpha");
+        Check(image_tags.DoString("e:tag{'lyprop',id='masked',mask='maskgray.tga'}",
+              "reapply lyc mask"),"reapply mask tag runs");
+        images.Draw();
+        Check(near(At(2,0),0,0,0),"lyprop mask reapplies grayscale alpha composition");
+        Check(image_tags.DoString("e:tag{'lydel',id='masked'}","delete masked layer"),
+              "delete masked layer runs");
+        // [lyedit mode="gray"] (the mode ART-05 actually uses) then stacking.
+        Check(image_tags.DoString(
+            "e:tag{'lyc',id='edited',file='editbase.tga'};"
+            "e:tag{'lyedit',id='edited',mode='gray'}","lyedit gray"),
+              "lyedit gray tag runs");
+        Check(layer_ok(images,"edited","editbase.tga"),
+              "lyedit keeps the base source file for reload/ARCV");
+        images.Draw();
+        Check(near(At(0,0),76,76,76,1),"lyedit gray maps red with the core luminance");
+        Check(near(At(1,0),150,150,150,1),"lyedit gray maps green with the core luminance");
+        Check(near(At(2,0),29,29,29,1),"lyedit gray maps blue with the core luminance");
+        Check(near(At(3,0),9,9,9,1),"lyedit gray keeps base alpha");
+        Check(image_tags.DoString("e:tag{'lyedit',id='edited',mode='negative'}",
+              "lyedit negative"),"lyedit negative stacks on the edited pixels");
+        images.Draw();
+        Check(near(At(0,0),179,179,179,1),"negative inverts the previous gray result");
+        Check(near(At(1,0),105,105,105,1),"second edit lands on the first edit's pixels");
+        Check(near(At(2,0),226,226,226,1),"edits stack in application order");
+        Check(image_tags.DoString(
+            "e:tag{'lyedit',id='edited',mode='multiply',color='80FFFF'};"
+            "e:tag{'lyedit',id='edited',mode='add',color='0A0A0A'}", "lyedit tint"),
+              "lyedit multiply/add tags run");
+        images.Draw();
+        Check(near(At(0,0),99,189,189,1),"multiply then add compose on the layer texture");
+        Check(near(At(1,0),62,115,115,1),"multiply/add preserve channel scaling");
+        Check(near(At(2,0),123,236,236,1),"multiply/add stack on every channel");
+        Check(image_tags.DoString("e:tag{'lydel',id='edited'}","delete edited layer"),
+              "delete edited layer runs");
+        // [lyedit mode="blend"] treats `file` as an overlay at (left, top).
+        Check(image_tags.DoString(
+            "e:tag{'lyc',id='blended',file='editbase.tga'};"
+            "e:tag{'lyedit',id='blended',mode='blend',file='editoverlay.tga',"
+            "left='0',top='0'}","lyedit blend"),
+              "lyedit blend tag runs");
+        images.Draw();
+        Check(near(At(0,0),127,128,0,1),"blend uses non-premultiplied src-over at the offset");
+        Check(near(At(1,0),0,255,0,1),"blend leaves an opaque green destination green");
+        Check(image_tags.DoString("e:tag{'lydel',id='blended'}","delete blended layer"),
+              "delete blended layer runs");
+        // A lyedit result is final: it reads the unmasked base image and
+        // overrides the mask, matching the core's override precedence.
+        Check(image_tags.DoString(
+            "e:tag{'lyc',id='maskedit',file='maskbase.tga',mask='maskgray.tga'};"
+            "e:tag{'lyedit',id='maskedit',mode='negative'}","mask then edit"),
+              "lyedit on a masked layer runs");
+        images.Draw();
+        Check(near(At(0,0),0,255,255,1),"lyedit reads the base red and negates to cyan");
+        Check(near(At(2,0),255,255,0,1),"lyedit overrides a mask that hid the base blue");
+        Check(image_tags.DoString(
+            "e:tag{'lydel',id='maskedit'};"
+            "e:tag{'lyc',id='maskmiss',file='maskbase.tga',mask='no-such-mask.tga'}",
+            "missing mask"),"missing-mask tag runs with a diagnostic");
+        images.Draw();
+        Check(near(At(2,0),0,0,255),"missing mask falls back to the unmasked base image");
+        Check(image_tags.DoString(
+            "e:tag{'lydel',id='maskmiss'};"
+            "e:tag{'lyc',id='maskdim',file='maskbase.tga',mask='mask2.tga'}",
+            "size-mismatched mask"),"mismatched-mask tag runs with a diagnostic");
+        images.Draw();
+        Check(near(At(2,0),0,0,255),"size-mismatched mask falls back to the base image");
+        Check(image_tags.DoString("e:tag{'lydel',id='maskdim'}","delete maskdim"),
+              "delete mismatched-mask layer runs");
+
+        // ARCV capture/restore replays the lyedit steps and keeps the mask.
+        artc::Compositor authored; authored.Init(32,32); authored.SetPackManager(&packs);
+        Check(authored.LoadImage("capmask","maskbase.tga","maskgray.tga"),
+              "load masked layer for capture");
+        authored.SetProps("capmask",{{"left","8"},{"top","0"}});
+        Check(authored.LoadImage("capedit","editbase.tga"),"load edited layer for capture");
+        Check(authored.EditLayerPixels("capedit","gray","","",0,0),"capture edit gray");
+        Check(authored.EditLayerPixels("capedit","negative","","",0,0),"capture edit negative");
+        std::vector<artc::SavedCommand> saved; std::string error;
+        const bool captured=authored.CaptureScene(saved,error);
+        Check(captured,("capture masked/edited scene: "+error).c_str());
+        int edit_commands=0;
+        for(const auto& command:saved) if(command.name=="lyedit") ++edit_commands;
+        Check(edit_commands==2,"capture stores one lyedit replay command per applied edit");
+        artc::Compositor restored; restored.Init(32,32); restored.SetPackManager(&packs);
+        const bool restored_ok=restored.RestoreScene(saved,error);
+        Check(restored_ok,("restore masked/edited scene: "+error).c_str());
+        restored.Draw();
+        Check(near(At(0,0),179,179,179,1),"restored lyedit layer replays its edit steps");
+        Check(near(At(10,0),0,0,0,1),"restored mask layer keeps its composed alpha");
+    }
     c.SetPackManager(&packs);Check(c.LoadFont(name),"load synthetic font");
     Check(c.SetText("2","AA\nAA",10,0xffffff,30,
         {{"align","center"},{"outline","1"},{"outlinecolor","0x000000"}}),"rasterize aligned outlined multiline text");
     c.SetProps("2",{{"left","0"},{"top","0"}});c.Draw();
-    auto left=At(2,4), edge=At(8,4), fill=At(10,4), second=At(10,14);
+    auto left=At(2,4), edge=At(6,4), fill=At(10,4), second=At(10,14);
     Check(left[0]==0 && left[2]==255,"center alignment retains left margin");
     Check(edge[0]==0 && edge[2]==0,"outline darkens the border");
     Check(fill[0]==255 && fill[2]==255,"glyph uses em-sized fill");

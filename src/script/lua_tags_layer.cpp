@@ -55,7 +55,15 @@ bool LuaEngine::TagLyCreate(const std::string &tag, TagAttrs &m) {
     if (!compositor_ || !m.count("id") || !m.count("file")) return false;
     if (packs_) {
         compositor_->SetPackManager(packs_);
-        compositor_->LoadImage(m["id"], ResolvePackPath(m["file"]));
+        // [lyc mask=] is a same-size grayscale image whose red channel
+        // multiplies the stored image's alpha (core resolve_with_mask).
+        // Passing it through the load path avoids decoding the base twice;
+        // the following lyprop-visible "mask" parameter keeps it in ARCV.
+        const std::string mask = m.count("mask") ? ResolvePackPath(m["mask"]) : "";
+        if (compositor_->LoadImage(m["id"], ResolvePackPath(m["file"]), mask) &&
+            m.count("mask")) {
+            compositor_->SetProps(m["id"], {{"mask", mask}});
+        }
     }
     return true;
 }
@@ -138,15 +146,27 @@ bool LuaEngine::TagFlip(const std::string &tag, TagAttrs &m) {
 
 // [trans] — retain the previous scene and start its transition.
 bool LuaEngine::TagTrans(const std::string &tag, TagAttrs &m) {
+    (void)tag;
     if (!compositor_) return false;
-    transition_wait_ = true;
-    // KrKr2-Next: crossfade from the last presented frame. type=1 is
-    // a plain fade; rule= names an 8-bit rule image in the pack.
-    int time = 0;
-    if (m.count("time")) time = std::atoi(m["time"].c_str());
-    if (time > 0) {
-        std::vector<uint8_t> rule;
-        int rw = 0, rh = 0;
+    // Core TransHandler: type defaults to 1, time to 1000 ms, input to 1.
+    // type=0 cuts with no transition or wait; only 1 (fade) and 2 (rule) run.
+    const int type = m.count("type") ? std::atoi(m["type"].c_str()) : 1;
+    const int time = m.count("time") ? std::atoi(m["time"].c_str())
+                                     : 1000;
+    int input = m.count("input") ? std::atoi(m["input"].c_str()) : 1;
+    if (input < 0) input = 0;
+    if (input > 2) input = 2;
+    transition_input_ = input;
+    if (type == 0 || time <= 0 || (type != 1 && type != 2)) {
+        compositor_->CancelTransition();
+        transition_wait_ = false;
+        transition_waiting_ = false;
+        return true;
+    }
+    // Rule images only participate in type=2; type=1 is always a plain fade.
+    std::vector<uint8_t> rule;
+    int rw = 0, rh = 0;
+    if (type == 2) {
         const auto rit = m.find("rule");
         if (rit != m.end() && !rit->second.empty() && packs_) {
             std::vector<uint8_t> png;
@@ -163,15 +183,27 @@ bool LuaEngine::TagTrans(const std::string &tag, TagAttrs &m) {
                 }
             }
         }
-        int vague = 0;
-        if (m.count("vague")) vague = std::atoi(m["vague"].c_str());
-        compositor_->BeginTransition(NowMs(), time, rule, rw, rh, vague);
     }
+    int vague = 0;
+    if (m.count("vague")) vague = std::atoi(m["vague"].c_str());
+    transition_wait_ = compositor_->BeginTransition(NowMs(), time, rule, rw, rh, vague);
     return true;
 }
 
 bool LuaEngine::TagLyEdit(const std::string &tag, TagAttrs &m) {
     if (!compositor_ || !m.count("id")) return false;
+    // [lyedit mode=...] — permanent CPU pixel processing of the layer image
+    // (core lyedit.rs). Negative/gray/sepia/add/multiply/blend; blend's
+    // `file` is an overlay placed at (left, top), not a layer image reload.
+    if (m.count("mode") && !m["mode"].empty()) {
+        const int left = m.count("left") ? std::atoi(m["left"].c_str()) : 0;
+        const int top = m.count("top") ? std::atoi(m["top"].c_str()) : 0;
+        const std::string overlay = m.count("file") ? ResolvePackPath(m["file"]) : "";
+        compositor_->EditLayerPixels(m["id"], m["mode"],
+                                     m.count("color") ? m["color"] : "",
+                                     overlay, left, top);
+        return true;
+    }
     // Replace a layer's image and/or restate its transform/alpha.
     if (m.count("file")) compositor_->LoadImage(m["id"], ResolvePackPath(m["file"]));
     std::map<std::string, std::string> props;
@@ -201,8 +233,9 @@ bool LuaEngine::TagUiTrans(const std::string &tag, TagAttrs &m) {
     if (!compositor_) return false;
     const std::string t = m.count("time") ? m["time"] : (m.count("0") ? m["0"] : "500");
     const int time = std::atoi(t.c_str());
-    transition_wait_ = true;
-    if (time > 0) compositor_->BeginTransition(NowMs(), time, {}, 0, 0, 0);
+    transition_input_ = 1;
+    transition_wait_ = time > 0 &&
+        compositor_->BeginTransition(NowMs(), time, {}, 0, 0, 0);
     return true;
 }
 
@@ -213,9 +246,13 @@ bool LuaEngine::TagLyDrag(const std::string &tag, TagAttrs &m) {
 }
 
 bool LuaEngine::TagHide(const std::string &tag, TagAttrs &m) {
+    (void)tag;
     if (!compositor_) return false;
+    // Core apply_hide_config: allow enables/disables the hide role; window
+    // (when given) replaces the layer list hidden while the mode is active.
+    // The windows are not touched until role 3/4 (or [exec command=hide]).
     const bool allow = !m.count("allow") || m["allow"] != "0";
-    // window= is a comma-separated layer list hidden while allow=1.
+    hide_allowed_ = allow;
     if (m.count("window")) {
         const std::string &list = m.at("window");
         auto trim = [](std::string v) {
@@ -224,21 +261,17 @@ bool LuaEngine::TagHide(const std::string &tag, TagAttrs &m) {
             while (b > a && std::isspace(static_cast<unsigned char>(v[b - 1]))) --b;
             return v.substr(a, b - a);
         };
+        hide_window_.clear();
         size_t s = 0;
         while (s <= list.size()) {
             size_t e = list.find(',', s);
             std::string id = trim(list.substr(s, e == std::string::npos ? std::string::npos : e - s));
-            if (!id.empty())
-                compositor_->SetProps(id, {{"visible", allow ? "0" : "1"}});
+            if (!id.empty()) hide_window_.push_back(id);
             if (e == std::string::npos) break;
             s = e + 1;
         }
     }
-    const bool want_hidden = !allow;
-    if (hidden_ != want_hidden) {
-        hidden_ = want_hidden;
-        FireNamedEvent(want_hidden ? "onhidein" : "onhideout");
-    }
+    if (!allow && hide_active_) ExitHideMode();
     return true;
 }
 

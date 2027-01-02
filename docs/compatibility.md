@@ -14,11 +14,11 @@ E-mote 的逐项证据、未知项和排期以[能力证据](emote-capability-ev
 | **配置** | `system.ini` 的 WINDOWS／ANDROID／IOS／WASM／SWITCH／PS4 节 |
 | **脚本** | Lua 5.1.5 与 `e` 桥表；`system/init.lua` 启动链、adv 框架；iet 解释器；可重入原生 asb runner；`$` 表达式求值；按键 override、逐帧边沿派发、事件过滤器与 auto-read |
 | **文本** | 消息层 `chgmsg`／`print`／`rt`；stb_truetype 多行栅格化；按层 font rect 与 wrap 折行；对齐、描边、ruby、基本禁则／悬挂、逐字入场、点击补全与按层多页 |
-| **图层** | lyc／lyprop／lydel／lyevent；按图层 ID 排序；父子变换与逆矩阵命中测试；draggable／dragarea；lytween、trans 和 lyshader；中间层蒙版／裁剪 |
+| **图层** | lyc／lyprop／lydel／lyevent；按图层 ID 排序；父子变换与逆矩阵命中测试；draggable／dragarea；lytween、trans 和 lyshader；中间层蒙版／裁剪；`lyc mask=` 灰度蒙版合成与 `lyedit` 六种像素操作（负片／灰度／棕褐／加色／乘色／叠加），支持 ARCV 回放 |
 | **渲染** | GLES2 层合成器、stage 坐标与 SIDECUT letterbox 视口；场景 FBO；`takess`／`savess` PNG 快照；draw[] 层诊断日志 |
-| **音频** | stb_vorbis 分块流与 OpenSL ES 播放器；BGM／SE／语音；曲目接续、逻辑声道、定时增益／声像与交叉淡化；`[wait se=]`、`setonsoundfinish` 和生命周期静音 |
+| **音频** | stb_vorbis 分块流与 OpenSL ES 播放器；BGM／SE／语音（含 `voice` 标签）；曲目接续、逻辑声道、定时增益／声像与交叉淡化；`[wait se=]`、`setonsoundfinish` 和生命周期静音；ARCV v4 逻辑 BGM 连续性与 `syncse` 语音门控 |
 | **视频** | 可选 FFmpeg 解复用／解码；支持全屏或指定图层、循环、等待与取消键 |
-| **存档** | Pluto 值图编解码；BOWS／1003 变量／图层日志与 BOWG 全局银行导入；自有 ARCV 检查点（原子写入与校验）和场景 PNG 缩略图 |
+| **存档** | Pluto 值图编解码；BOWS／1003 变量／图层日志与 BOWG 全局银行／已读节点导入（仅编译 `.asb` 节点映射）；自有 ARCV 检查点（原子写入与校验、v2–v4 兼容、backlog 与 BGM 状态）和场景 PNG 缩略图 |
 | **E-mote** | 部分 PSB v2–v4、MDF／zlib 与有限 lzfs；多种纹理格式、有限场景求值、GLES 绘制和 `EmotePlayer`／Lua 代理。并非完整 SDK，详见专项能力文档 |
 | **输入** | 归一化键事件、触摸／tap、slider 拖拽和事件过滤器 |
 | **JNI** | 原有 JNI 接口、`ANativeActivity` 与 DebugBridge.nativeInstall 引导 |
@@ -40,7 +40,7 @@ E-mote 的逐项证据、未知项和排期以[能力证据](emote-capability-ev
 
 - 不支持原版任意 VM 状态快照、BOWS／BOWG 双向写出或内嵌截图导入；自有 ARCV 检查点不是 BOWS 等价物。
 - 真正 EGL context loss 后的无损 GL 重建尚未实现，进程被系统终止也不会自动恢复会话。
-- HLSL 仅覆盖已验证游戏使用的运行时子集，不是通用 D3D HLSL 编译器。
+- HLSL 仅覆盖旧版 D3D9 FX、register 风格和常见 DX11 运行时子集，不是通用 D3D HLSL 编译器；不支持的结构会在编译前给出明确诊断。
 
 ### 文本与资源
 

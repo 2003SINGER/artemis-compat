@@ -11,6 +11,15 @@ enable_testing()
 set(ARTC_TEST_DATA_DIR "${CMAKE_CURRENT_SOURCE_DIR}/data" CACHE PATH
     "Runtime location of synthetic test fixtures")
 
+# Desktop GLES test builds provide a test-only headless core for the
+# backend-independent logic suites; explicit GL/audio suites link the real
+# selected-backend core directly. Other builds have only artemis_core.
+if(TARGET artemis_core_test_headless)
+    set(ARTC_TEST_LOGIC_CORE artemis_core_test_headless)
+else()
+    set(ARTC_TEST_LOGIC_CORE artemis_core)
+endif()
+
 foreach(backend gles desktop)
     add_executable(shader_backend_${backend} shader_backend_regressions.cpp)
     target_compile_features(shader_backend_${backend} PRIVATE cxx_std_17)
@@ -47,23 +56,37 @@ if(ANDROID)
 endif()
 
 add_executable(engine_context_regressions engine_context_regressions.cpp)
-target_link_libraries(engine_context_regressions PRIVATE artemis::core)
+target_link_libraries(engine_context_regressions PRIVATE ${ARTC_TEST_LOGIC_CORE})
 add_test(NAME engine_context_regressions COMMAND engine_context_regressions)
 
+add_executable(portable_regressions portable_regressions.cpp)
+target_link_libraries(portable_regressions PRIVATE ${ARTC_TEST_LOGIC_CORE})
+add_test(NAME portable_regressions COMMAND portable_regressions)
+
+add_executable(host_vfs_regressions host_vfs_regressions.cpp)
+target_link_libraries(host_vfs_regressions PRIVATE ${ARTC_TEST_LOGIC_CORE})
+add_test(NAME host_vfs_regressions COMMAND host_vfs_regressions)
+
 add_executable(system_voice_regressions system_voice_regressions.cpp)
-target_link_libraries(system_voice_regressions PRIVATE artemis_core)
+target_link_libraries(system_voice_regressions PRIVATE ${ARTC_TEST_LOGIC_CORE})
 add_test(NAME system_voice_regressions COMMAND system_voice_regressions)
 
 add_executable(runtime_regressions runtime_regressions.cpp)
-target_link_libraries(runtime_regressions PRIVATE artemis_core)
+target_link_libraries(runtime_regressions PRIVATE ${ARTC_TEST_LOGIC_CORE})
 add_test(NAME runtime_regressions COMMAND runtime_regressions)
 
 add_executable(compositor_index_regressions compositor_index_regressions.cpp)
-target_link_libraries(compositor_index_regressions PRIVATE artemis_core)
+target_link_libraries(compositor_index_regressions PRIVATE ${ARTC_TEST_LOGIC_CORE})
 add_test(NAME compositor_index_regressions COMMAND compositor_index_regressions)
 
+# GL-free pixel semantics shared by [lyc mask=] and [lyedit]: mask alpha
+# composition plus the six CPU edit modes. Headless build, synthetic buffers.
+add_executable(layer_image_ops_regressions layer_image_ops_regressions.cpp)
+target_link_libraries(layer_image_ops_regressions PRIVATE ${ARTC_TEST_LOGIC_CORE})
+add_test(NAME layer_image_ops_regressions COMMAND layer_image_ops_regressions)
+
 add_executable(numeric_property_regressions numeric_property_regressions.cpp)
-target_link_libraries(numeric_property_regressions PRIVATE artemis_core)
+target_link_libraries(numeric_property_regressions PRIVATE ${ARTC_TEST_LOGIC_CORE})
 add_test(NAME numeric_property_regressions COMMAND numeric_property_regressions)
 
 add_executable(emote_regressions emote_regressions.cpp)
@@ -73,11 +96,11 @@ add_test(NAME emote_regressions COMMAND emote_regressions)
 add_executable(audio_stream_regressions audio_stream_regressions.cpp)
 target_compile_definitions(audio_stream_regressions PRIVATE
     ARTC_TEST_DATA="${ARTC_TEST_DATA_DIR}")
-target_link_libraries(audio_stream_regressions PRIVATE artemis_core)
+target_link_libraries(audio_stream_regressions PRIVATE ${ARTC_TEST_LOGIC_CORE})
 add_test(NAME audio_stream_regressions COMMAND audio_stream_regressions)
 
 add_executable(audio_ownership_regressions audio_ownership_regressions.cpp)
-target_link_libraries(audio_ownership_regressions PRIVATE artemis_core)
+target_link_libraries(audio_ownership_regressions PRIVATE ${ARTC_TEST_LOGIC_CORE})
 add_test(NAME audio_ownership_regressions COMMAND audio_ownership_regressions)
 
 # The Apple backend regressions exercise the real Audio::Impl, which is
@@ -88,73 +111,80 @@ if(ARTC_PLATFORM_DEFINES AND "ARTC_AUDIO_APPLE=1" IN_LIST ARTC_PLATFORM_DEFINES)
     target_link_libraries(apple_audio_regressions PRIVATE artemis_core)
     add_test(NAME apple_audio_regressions COMMAND apple_audio_regressions)
 endif()
+if(ARTC_PLATFORM_DEFINES AND "ARTC_AUDIO_SDL=1" IN_LIST ARTC_PLATFORM_DEFINES)
+    add_executable(sdl_audio_regressions sdl_audio_regressions.cpp)
+    target_link_libraries(sdl_audio_regressions PRIVATE artemis_core)
+    add_test(NAME sdl_audio_regressions COMMAND sdl_audio_regressions)
+    set_tests_properties(sdl_audio_regressions PROPERTIES
+        ENVIRONMENT "SDL_AUDIODRIVER=dummy")
+endif()
 
 add_executable(asb_runner_regressions asb_runner_regressions.cpp)
-target_link_libraries(asb_runner_regressions PRIVATE artemis_core)
+target_link_libraries(asb_runner_regressions PRIVATE ${ARTC_TEST_LOGIC_CORE})
 add_test(NAME asb_runner_regressions COMMAND asb_runner_regressions)
 
 add_executable(save_regressions save_regressions.cpp)
-target_link_libraries(save_regressions PRIVATE artemis_core)
+target_link_libraries(save_regressions PRIVATE ${ARTC_TEST_LOGIC_CORE})
 add_test(NAME save_regressions COMMAND save_regressions)
 
 add_executable(checkpoint_regressions checkpoint_regressions.cpp)
-target_link_libraries(checkpoint_regressions PRIVATE artemis_core)
+target_link_libraries(checkpoint_regressions PRIVATE ${ARTC_TEST_LOGIC_CORE})
 add_test(NAME checkpoint_regressions COMMAND checkpoint_regressions)
 
 add_executable(iet_regressions iet_regressions.cpp)
-target_link_libraries(iet_regressions PRIVATE artemis_core)
+target_link_libraries(iet_regressions PRIVATE ${ARTC_TEST_LOGIC_CORE})
 add_test(NAME iet_regressions COMMAND iet_regressions)
 
 add_executable(pf8_regressions pf8_regressions.cpp)
-target_link_libraries(pf8_regressions PRIVATE artemis_core)
+target_link_libraries(pf8_regressions PRIVATE ${ARTC_TEST_LOGIC_CORE})
 add_test(NAME pf8_regressions COMMAND pf8_regressions)
 
 add_executable(preprocess_regressions preprocess_regressions.cpp)
-target_link_libraries(preprocess_regressions PRIVATE artemis_core)
+target_link_libraries(preprocess_regressions PRIVATE ${ARTC_TEST_LOGIC_CORE})
 add_test(NAME preprocess_regressions COMMAND preprocess_regressions)
 
 add_executable(psb_encrypted_regressions psb_encrypted_regressions.cpp)
-target_link_libraries(psb_encrypted_regressions PRIVATE artemis_core)
+target_link_libraries(psb_encrypted_regressions PRIVATE ${ARTC_TEST_LOGIC_CORE})
 add_test(NAME psb_encrypted_regressions COMMAND psb_encrypted_regressions)
 
 add_executable(hlsl_glsl_regressions hlsl_glsl_regressions.cpp)
-target_link_libraries(hlsl_glsl_regressions PRIVATE artemis_core)
+target_link_libraries(hlsl_glsl_regressions PRIVATE ${ARTC_TEST_LOGIC_CORE})
 add_test(NAME hlsl_glsl_regressions COMMAND hlsl_glsl_regressions)
 
 add_executable(emote_mesh_regressions emote_mesh_regressions.cpp)
-target_link_libraries(emote_mesh_regressions PRIVATE artemis_core)
+target_link_libraries(emote_mesh_regressions PRIVATE ${ARTC_TEST_LOGIC_CORE})
 add_test(NAME emote_mesh_regressions COMMAND emote_mesh_regressions)
 
 add_executable(block_decode_regressions block_decode_regressions.cpp)
-target_link_libraries(block_decode_regressions PRIVATE artemis_core)
+target_link_libraries(block_decode_regressions PRIVATE ${ARTC_TEST_LOGIC_CORE})
 add_test(NAME block_decode_regressions COMMAND block_decode_regressions)
 
 add_executable(layer_kind_regressions layer_kind_regressions.cpp)
-target_link_libraries(layer_kind_regressions PRIVATE artemis_core)
+target_link_libraries(layer_kind_regressions PRIVATE ${ARTC_TEST_LOGIC_CORE})
 add_test(NAME layer_kind_regressions COMMAND layer_kind_regressions)
 
 add_executable(expression_regressions expression_regressions.cpp)
-target_link_libraries(expression_regressions PRIVATE artemis_core)
+target_link_libraries(expression_regressions PRIVATE ${ARTC_TEST_LOGIC_CORE})
 add_test(NAME expression_regressions COMMAND expression_regressions)
 
 add_executable(text_rules_regressions text_rules_regressions.cpp)
-target_link_libraries(text_rules_regressions PRIVATE artemis_core)
+target_link_libraries(text_rules_regressions PRIVATE ${ARTC_TEST_LOGIC_CORE})
 add_test(NAME text_rules_regressions COMMAND text_rules_regressions)
 
 add_executable(emote_timeline_regressions emote_timeline_regressions.cpp)
-target_link_libraries(emote_timeline_regressions PRIVATE artemis_core)
+target_link_libraries(emote_timeline_regressions PRIVATE ${ARTC_TEST_LOGIC_CORE})
 add_test(NAME emote_timeline_regressions COMMAND emote_timeline_regressions)
 
 add_executable(emote_sync_regressions emote_sync_regressions.cpp)
-target_link_libraries(emote_sync_regressions PRIVATE artemis_core)
+target_link_libraries(emote_sync_regressions PRIVATE ${ARTC_TEST_LOGIC_CORE})
 add_test(NAME emote_sync_regressions COMMAND emote_sync_regressions)
 
 add_executable(emote_combinator_scene_regressions emote_combinator_scene_regressions.cpp)
-target_link_libraries(emote_combinator_scene_regressions PRIVATE artemis_core)
+target_link_libraries(emote_combinator_scene_regressions PRIVATE ${ARTC_TEST_LOGIC_CORE})
 add_test(NAME emote_combinator_scene_regressions COMMAND emote_combinator_scene_regressions)
 
 add_executable(runtime_state_regressions runtime_state_regressions.cpp)
-target_link_libraries(runtime_state_regressions PRIVATE artemis_core)
+target_link_libraries(runtime_state_regressions PRIVATE ${ARTC_TEST_LOGIC_CORE})
 add_test(NAME runtime_state_regressions COMMAND runtime_state_regressions)
 
 add_executable(glyph_atlas_regressions glyph_atlas_regressions.cpp)
@@ -162,8 +192,16 @@ target_include_directories(glyph_atlas_regressions PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/render)
 target_compile_definitions(glyph_atlas_regressions PRIVATE
     ARTC_TEST_DATA="${ARTC_TEST_DATA_DIR}")
-target_link_libraries(glyph_atlas_regressions PRIVATE artemis_core)
+target_link_libraries(glyph_atlas_regressions PRIVATE ${ARTC_TEST_LOGIC_CORE})
 add_test(NAME glyph_atlas_regressions COMMAND glyph_atlas_regressions)
+
+add_executable(font_layout_regressions font_layout_regressions.cpp)
+target_include_directories(font_layout_regressions PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/render)
+target_compile_definitions(font_layout_regressions PRIVATE
+    ARTC_TEST_DATA="${ARTC_TEST_DATA_DIR}")
+target_link_libraries(font_layout_regressions PRIVATE ${ARTC_TEST_LOGIC_CORE})
+add_test(NAME font_layout_regressions COMMAND font_layout_regressions)
 
 # Video decoding only when the core was built with FFmpeg and the tool is
 # available to synthesize a fixture.
@@ -180,7 +218,7 @@ if(ARTC_DEFINES AND "ARTC_HAS_FFMPEG=1" IN_LIST ARTC_DEFINES)
             VERBATIM)
         add_executable(video_decoder_regressions video_decoder_regressions.cpp
             "${ARTC_TEST_MOVIE}")
-        target_link_libraries(video_decoder_regressions PRIVATE artemis_core)
+        target_link_libraries(video_decoder_regressions PRIVATE ${ARTC_TEST_LOGIC_CORE})
         add_test(NAME video_decoder_regressions COMMAND video_decoder_regressions
             "${ARTC_TEST_MOVIE}")
     endif()
@@ -251,18 +289,30 @@ if(ARTC_TEST_CGL)
     target_compile_definitions(emote_preview PRIVATE
         ARTC_HAS_GLES=1 ARTC_USE_DESKTOP_GL=1 ARTC_TEST_CGL=1)
     target_link_libraries(emote_preview PRIVATE artemis_deps "-framework OpenGL")
+    if(_artc_audio STREQUAL "APPLE")
+        # Both CGL targets recompile ARTC_CORE_SOURCES, which contains
+        # audio_apple.mm when the Apple backend is selected. They do not link
+        # artemis_platform, so carry the AudioUnit frameworks explicitly (the
+        # same fix as the artemis-mac host in the top-level CMakeLists).
+        target_link_libraries(compositor_regressions PRIVATE
+            "-framework AVFoundation" "-framework CoreAudio"
+            "-framework AudioToolbox" "-framework Foundation")
+        target_link_libraries(emote_preview PRIVATE
+            "-framework AVFoundation" "-framework CoreAudio"
+            "-framework AudioToolbox" "-framework Foundation")
+    endif()
 endif()
 
 add_executable(emote_control_regressions emote_control_regressions.cpp)
-target_link_libraries(emote_control_regressions PRIVATE artemis_core)
+target_link_libraries(emote_control_regressions PRIVATE ${ARTC_TEST_LOGIC_CORE})
 add_test(NAME emote_control_regressions COMMAND emote_control_regressions)
 
 add_executable(emote_control_player_regressions emote_control_player_regressions.cpp)
-target_link_libraries(emote_control_player_regressions PRIVATE artemis_core)
+target_link_libraries(emote_control_player_regressions PRIVATE ${ARTC_TEST_LOGIC_CORE})
 add_test(NAME emote_control_player_regressions COMMAND emote_control_player_regressions)
 
 add_executable(emote_mirror_regressions emote_mirror_regressions.cpp)
-target_link_libraries(emote_mirror_regressions PRIVATE artemis_core)
+target_link_libraries(emote_mirror_regressions PRIVATE ${ARTC_TEST_LOGIC_CORE})
 add_test(NAME emote_mirror_regressions COMMAND emote_mirror_regressions)
 
 # Android JNI layer: host-testable helpers (no <jni.h>; fake JNI environment)
@@ -279,20 +329,27 @@ if(ARTC_PYTHON3)
 endif()
 
 # Synthetic hit geometry exercises host pause and Lua drag behavior without GL.
-if(_artc_graphics STREQUAL "HEADLESS")
+# A desktop GLES test build still provides the headless test core for this.
+if(_artc_graphics STREQUAL "HEADLESS" OR TARGET artemis_core_test_headless)
     add_executable(session_pause_regressions session_pause_regressions.cpp)
-    target_link_libraries(session_pause_regressions PRIVATE artemis::core)
+    target_link_libraries(session_pause_regressions PRIVATE ${ARTC_TEST_LOGIC_CORE})
     add_test(NAME session_pause_regressions COMMAND session_pause_regressions)
 endif()
 
 add_executable(iet_indented_lua_regressions iet_indented_lua_regressions.cpp)
-target_link_libraries(iet_indented_lua_regressions PRIVATE artemis::core)
+target_link_libraries(iet_indented_lua_regressions PRIVATE ${ARTC_TEST_LOGIC_CORE})
 add_test(NAME iet_indented_lua_regressions COMMAND iet_indented_lua_regressions)
 
 add_executable(lua_random_range_regressions lua_random_range_regressions.cpp)
-target_link_libraries(lua_random_range_regressions PRIVATE artemis::core)
+target_link_libraries(lua_random_range_regressions PRIVATE ${ARTC_TEST_LOGIC_CORE})
 add_test(NAME lua_random_range_regressions COMMAND lua_random_range_regressions)
 
 add_executable(lua_tag_filter_attrs_regressions lua_tag_filter_attrs_regressions.cpp)
-target_link_libraries(lua_tag_filter_attrs_regressions PRIVATE artemis::core)
+target_link_libraries(lua_tag_filter_attrs_regressions PRIVATE ${ARTC_TEST_LOGIC_CORE})
 add_test(NAME lua_tag_filter_attrs_regressions COMMAND lua_tag_filter_attrs_regressions)
+
+add_executable(alreadyread_regressions alreadyread_regressions.cpp)
+target_compile_definitions(alreadyread_regressions PRIVATE
+    ARTC_TEST_DATA="${ARTC_TEST_DATA_DIR}")
+target_link_libraries(alreadyread_regressions PRIVATE ${ARTC_TEST_LOGIC_CORE})
+add_test(NAME alreadyread_regressions COMMAND alreadyread_regressions)

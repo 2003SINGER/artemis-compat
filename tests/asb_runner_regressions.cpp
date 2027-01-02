@@ -2,9 +2,9 @@
 //
 // Fixtures are synthetic .iet text scripts packed into a generated pf8 (same
 // writer as pf8_regressions) plus a minimal LuaEngine. Tag dispatch on an
-// unregistered tag is a no-op that emits the first-seen `tag[trace]` line, so
-// the *order* of unique step tags is the execution trace — no game assets,
-// no GL.
+// unregistered tag is a no-op that emits the first-seen `tag[trace]` line and
+// one audit WARN; the *order* of unique step tags is the execution trace — no
+// game assets, no GL.
 //
 // Covered: linear+jump, 3-deep nested call/return, cross-file call/return,
 // the [return]→call resume point (pc_pending_), event-frame resume, DiscardFlow.
@@ -208,6 +208,17 @@ int main() {
              "*finish\n[calllua function=\"cleanup_debug_replay\"]\n[return]\n"},
             {"debug_long.iet", debug_long_script},
             {"debug_loop.iet", "*start\n[jump label=\"start\"]\n"},
+            // indirect script targets: calllua function and call file/label
+            // come from variables resolved at dispatch time.
+            {"indirect.iet",
+             "*start\n[var name=\"t.lua\" data=\"indirect_main_fn\"]\n"
+             "[var name=\"t.file\" data=\"indirect_sub.iet\"]\n"
+             "[var name=\"t.lab\" data=\"go\"]\n"
+             "[calllua function=\"$t.lua\"]\n"
+             "[call file=\"$t.file\" label=\"$t.lab\"]\n"
+             "[stepAfter]\n[return]\n"},
+            {"indirect_sub.iet",
+             "*go\n[calllua function=\"indirect_sub_fn\"]\n[return]\n"},
         });
         std::ofstream out(pack_path, std::ios::binary | std::ios::trunc);
         out.write(reinterpret_cast<const char *>(bytes.data()), (std::streamsize)bytes.size());
@@ -344,8 +355,9 @@ int main() {
         Check(runner.StackFiles().size() == 2, "post-discard call keeps its caller frame");
         Run(runner, lua);
         artc::SetLogSink(nullptr);
-        Check(trace.count("stepP0") == 1, "caller step ran before the call");
-        Check(trace.count("stepS2") == 1, "callee body ran");
+        Check(trace.count("tag[trace]: stepP0") == 1,
+              "caller step ran before the call");
+        Check(trace.count("tag[trace]: stepS2") == 1, "callee body ran");
         Check(runner.StackFiles().size() == 1,
               "callee return popped the caller frame instead of halting empty");
     }
@@ -381,8 +393,10 @@ int main() {
         Check(lua.IsWaiting(), "restore current wait");
         Run(runner, lua);
         artc::SetLogSink(nullptr);
-        Check(trace.count("stepFM0") == 1 && trace.count("stepFS1") == 1 &&
-              trace.count("stepFS2") == 1 && trace.count("stepFM2") == 1,
+        Check(trace.count("tag[trace]: stepFM0") == 1 &&
+              trace.count("tag[trace]: stepFS1") == 1 &&
+              trace.count("tag[trace]: stepFS2") == 1 &&
+              trace.count("tag[trace]: stepFM2") == 1,
               "restored flow continues once through caller and callee");
 
         const auto before = runner.StackFiles();
@@ -821,6 +835,26 @@ int main() {
                   runner.CurrentFile() == file && runner.CurrentIndex() == pc &&
                   runner.Size() == size,
               "failed synchronous call preserves the caller cursor, stack and wait");
+    }
+
+    // ---- 16) indirect calllua/jump targets resolve variables ---------------
+    {
+        Trace trace;
+        artc::SetLogSink([&trace](int, const std::string &m) { trace.lines.push_back(m); });
+        artc::LuaEngine lua;
+        Check(lua.Init(&packs, ini, "android", 1280, 720), "lua init (indirect targets)");
+        Check(lua.DoString(R"(
+            function indirect_main_fn() e:tag{'stepIndirectLua'} end
+            function indirect_sub_fn() e:tag{'stepIndirectSub'} end
+        )", "indirect target functions"), "define indirect target callbacks");
+        artc::AsbRunner runner;
+        runner.SetPackSource(&packs);
+        Check(runner.Jump("indirect.iet", "start"), "load indirect target caller");
+        Run(runner, lua);
+        artc::SetLogSink(nullptr);
+        const auto steps = OnlyStepsWithPrefix(trace.steps(), "step");
+        const std::vector<std::string> want{"stepIndirectLua", "stepIndirectSub", "stepAfter"};
+        Check(steps == want, "calllua function and call file/label resolve $variables before dispatch");
     }
 
     fs::remove_all(dir);

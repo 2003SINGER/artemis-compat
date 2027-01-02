@@ -90,9 +90,17 @@ std::vector<float> Numbers(std::string s) {
 }
 void Uniform(uint32_t p,const char* name,float value) {glUniform1f(glGetUniformLocation(p,name),value);}
 }
-uint32_t LayerShaders::Compile(const std::string& source,bool wrap) {
+uint32_t LayerShaders::Compile(const std::string& source,bool wrap,const std::string& shaderId) {
     // Artemis PC effects are an HLSL subset; adapt them to GLSL first.
-    std::string fragment=LooksLikeHlsl(source)?TranslateHlslToGlsl(source):source;
+    std::string fragment=source;
+    if(LooksLikeHlsl(source)) {
+        std::string error;
+        if(!TranslateHlslToGlsl(source,fragment,error)) {
+            Log(kLogError,std::string("layer shader translate [")+(shaderId.empty()?"?":shaderId)+
+                           "] failed: "+error);
+            return 0;
+        }
+    }
     if(wrap) {
         // Keep an optional #version as the first directive. Game shaders produce
         // straight RGBA; the wrapper applies group opacity exactly once and
@@ -102,12 +110,12 @@ uint32_t LayerShaders::Compile(const std::string& source,bool wrap) {
         fragment.insert(prefix,"#define main artc_game_main\n");
         fragment+="\n#undef main\nuniform lowp float artc_opacity;\nvoid main(){artc_game_main();gl_FragColor.a*=artc_opacity;gl_FragColor.rgb*=gl_FragColor.a;}\n";
     }
-    auto shader=[](GLenum type,const std::string& code)->GLuint {
+    auto shader=[&](GLenum type,const std::string& code)->GLuint {
         const std::string adapted=ShaderSourceForBackend(code);
         GLuint id=glCreateShader(type);const char* s=adapted.c_str();glShaderSource(id,1,&s,nullptr);glCompileShader(id);
         GLint ok=0;glGetShaderiv(id,GL_COMPILE_STATUS,&ok);
         if(!ok){char log[2048]={};glGetShaderInfoLog(id,sizeof(log),nullptr,log);
-            Log(kLogError,std::string("layer shader compile: ")+log);glDeleteShader(id);return 0;}
+            Log(kLogError,std::string("layer shader compile [")+(shaderId.empty()?"?":shaderId)+"]: "+log);glDeleteShader(id);return 0;}
         return id;
     };
     const GLuint vs=shader(GL_VERTEX_SHADER,vertex),fs=shader(GL_FRAGMENT_SHADER,fragment);
@@ -116,12 +124,12 @@ uint32_t LayerShaders::Compile(const std::string& source,bool wrap) {
     glBindAttribLocation(p,0,"a_pos");glBindAttribLocation(p,1,"a_uv");glLinkProgram(p);
     glDeleteShader(vs);glDeleteShader(fs);GLint ok=0;glGetProgramiv(p,GL_LINK_STATUS,&ok);
     if(!ok){char log[2048]={};glGetProgramInfoLog(p,sizeof(log),nullptr,log);
-        Log(kLogError,std::string("layer shader link: ")+log);glDeleteProgram(p);return 0;}
+        Log(kLogError,std::string("layer shader link [")+(shaderId.empty()?"?":shaderId)+"]: "+log);glDeleteProgram(p);return 0;}
     return p;
 }
 bool LayerShaders::Load(const std::string& id,const std::string& source) {
     if(id.empty() || source.empty() || source.size()>1024*1024)return false;
-    const auto p=Compile(source,true);if(!p)return false;
+    const auto p=Compile(source,true,id);if(!p)return false;
     auto& old=programs_[id];if(old.gl)glDeleteProgram(old.gl);old={p,source};return true;
 }
 void LayerShaders::ReleaseGl() {
@@ -181,7 +189,7 @@ bool LayerShaders::End(size_t depth,const LayerEffect& effect,uint32_t parent,bo
     if(!effect.shader.empty()) {
         auto it=programs_.find(effect.shader);
         if(it!=programs_.end()) {
-            if(!it->second.gl)it->second.gl=Compile(it->second.source,true);
+            if(!it->second.gl)it->second.gl=Compile(it->second.source,true,it->first);
             if(it->second.gl)p=it->second.gl;
         }
     }

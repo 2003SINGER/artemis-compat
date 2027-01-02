@@ -5,6 +5,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #if !defined(_WIN32)
 #include <fcntl.h>
 #include <unistd.h>
@@ -43,7 +44,10 @@ bool Pf8Reader::ReadAt(uint64_t offset, void *buf, size_t len) const {
     }
     return true;
 #else
-    FILE *fp = std::fopen(path_.c_str(), "rb");
+    // Engine paths are UTF-8; Windows' narrow fopen uses the ANSI code page.
+    // Convert through the filesystem path so Chinese/Japanese/space paths work.
+    const std::wstring wide = std::filesystem::u8path(path_).wstring();
+    FILE *fp = _wfopen(wide.c_str(), L"rb");
     if (!fp) return false;
     if (std::fseek(fp, static_cast<long>(offset), SEEK_SET) != 0) {
         std::fclose(fp);
@@ -125,16 +129,33 @@ bool Pf8Reader::OpenFd(const std::string &path, int fd,
         return false;
     }
 
+    // Every declared record needs at least 16 bytes (name_len + pad + offset +
+    // size). Reject an impossible count before reserving; a truncated table
+    // must fail the open rather than expose a partial index that reads as a
+    // valid pack.
+    if (file_count > table_bytes / 16 || file_count > entries_.max_size() ||
+        file_count > index_.max_size()) {
+        Close();
+        return false;
+    }
     entries_.reserve(file_count);
     index_.reserve(file_count);
     size_t pos = 0;
-    for (uint32_t n = 0; n < file_count && pos + 4 <= table.size(); ++n) {
+    for (uint32_t n = 0; n < file_count; ++n) {
+        if (pos + 4 > table.size()) {
+            Close();
+            return false;
+        }
         const uint32_t name_len = static_cast<uint32_t>(table[pos]) |
                                  (static_cast<uint32_t>(table[pos + 1]) << 8) |
                                  (static_cast<uint32_t>(table[pos + 2]) << 16) |
                                  (static_cast<uint32_t>(table[pos + 3]) << 24);
         pos += 4;
-        if (pos + name_len + 12 > table.size()) break;
+        if (name_len > table.size() - pos ||
+            pos + static_cast<size_t>(name_len) + 12 > table.size()) {
+            Close();
+            return false;
+        }
         Pf8Entry e;
         e.name.assign(reinterpret_cast<const char *>(table.data()) + pos, name_len);
         pos += name_len;

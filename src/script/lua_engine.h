@@ -14,6 +14,7 @@
 #include "pack/pack_manager.h"
 #include "input/input_state.h"
 #include "input/auto_read.h"
+#include "save/read_history.h"
 #include "script/dialog_request.h"
 #include "util/snapshot_image.h"
 #include "util/text.h"
@@ -107,6 +108,10 @@ public:
     // lifecycle audio mute (shell onPause/onResume hooks)
     void PauseAudio();
     void ResumeAudio();
+    // Host lifecycle notification for [autosave allow=1]: call when the app
+    // moves to the background. Saves __Autosave.dat once (core
+    // notify_lifecycle(1)); a no-op for every other allow value.
+    void NotifyBackground();
     // Freeze e:now() / timed [wait] so park/resume does not skip the
     // scene. wait_until_ is an absolute steady_clock deadline.
     void PauseClock();
@@ -132,6 +137,25 @@ public:
     bool PopQueuedTag(std::string *name,
                       std::vector<std::pair<std::string, std::string>> *attrs);
     bool HasQueuedTag() const { return !tag_queue_.empty(); }
+    using QueuedTag =
+        std::pair<std::string,
+                  std::vector<std::pair<std::string, std::string>>>;
+    // Move every pending queued tag out in FIFO order. Used by the runner's
+    // queued-call barrier: tags already waiting when a call runs belong to the
+    // caller's continuation and must be deferred until the call returns.
+    std::vector<QueuedTag> TakeQueuedTags() {
+        std::vector<QueuedTag> out;
+        out.reserve(tag_queue_.size());
+        while (!tag_queue_.empty()) {
+            out.push_back(std::move(tag_queue_.front()));
+            tag_queue_.pop_front();
+        }
+        return out;
+    }
+    // Append previously deferred tags after anything the callee enqueued.
+    void RestoreQueuedTags(std::vector<QueuedTag> tags) {
+        for (auto &tag : tags) tag_queue_.push_back(std::move(tag));
+    }
     // Peek the name of the next queued tag ("" when empty) — lets the host
     // step loop pick up eqwait's pending "wait" at a command boundary.
     std::string QueuedTagName() const {
@@ -178,6 +202,12 @@ public:
             e.mode_seq = ++lyevent_seq_;
         }
     }
+    // setonvideofinish/delonvideofinish by layer id ("" = fullscreen/global).
+    struct VideoFinishHandler {
+        std::string file, label, handler;
+        bool call = false;
+        std::vector<std::pair<std::string, std::string>> attrs;
+    };
 
     // A [stop]/[return] arriving as a tag (e.g. estag_call's final stop)
     // halts the native runner through this hook. The tag name ("stop" or
@@ -231,6 +261,10 @@ public:
         std::string sound_key, video_key;
         std::chrono::steady_clock::time_point deadline;
         double auto_elapsed;
+        // [exkey] button filter: empty for an ordinary advance/click wait.
+        // Not part of the checkpoint wait (asb_parser owns that layout); a
+        // restored key wait degrades to a normal advance wait.
+        std::set<int> key_wait;
     };
     WaitState SuspendWait();
     void RestoreWait(const WaitState& state);
@@ -246,7 +280,13 @@ public:
     }
     // [exit] tag = the framework's go_exit (title exit → dialog YES). The
     // host loop terminates the app once this is observed.
-    void RequestExit() { exit_requested_ = true; }
+    // With [autosave allow=1] the exit path saves __Autosave.dat first (core
+    // notify_lifecycle(0)); a host-side window close still needs to call the
+    // same hook itself.
+    void RequestExit() {
+        MaybeAutosaveOnExit();
+        exit_requested_ = true;
+    }
     bool ConsumeExitRequest() {
         const bool r = exit_requested_;
         exit_requested_ = false;
@@ -262,6 +302,8 @@ public:
     // Persist / restore the script variable bank (fsave_pluto values) around
     // the [save] tag / a [reset] reboot.
     bool SaveSystemData();
+    bool SaveReadHistory();
+    void LoadReadHistory();
     bool SaveSnapshot(const std::string& file);
     void LoadSystemData();
     bool LoadSnapshot(const std::string& file);
@@ -285,6 +327,10 @@ public:
     double NowMs() const;
     // KrKr2-Next: fire due setonsoundfinish callbacks (called per frame).
     void PollSoundFinish();
+    // Notify that a video layer finished naturally (non-loop playback reached
+    // its end). Layer video passes its layer id; fullscreen video passes "" to
+    // use the global handler. Stops/replacements must NOT call this.
+    bool DispatchVideoFinish(const std::string &layer_id);
 
 private:
     static int l_tag(lua_State *L);
@@ -306,12 +352,21 @@ private:
     // var / debug (lua_tags_var.cpp)
     bool TagVarRaw(lua_State *L);
     bool TagDebugRaw(lua_State *L);
-    // input / auto-mode / event registries (lua_tags_input.cpp)
+    // input / auto-mode / skip / event registries (lua_tags_input.cpp)
     bool TagAutoMode(const std::string &tag, TagAttrs &m);
-    bool TagExecAutoMode(const std::string &tag, TagAttrs &m);
+    bool TagSkip(const std::string &tag, TagAttrs &m);
+    bool TagAutoSkipDisable(const std::string &tag, TagAttrs &m);
+    bool TagBacklog(const std::string &tag, TagAttrs &m);
+    bool TagWriteBacklog(const std::string &tag, TagAttrs &m);
+    bool TagAlreadyRead(const std::string &tag, TagAttrs &m);
+    bool TagExec(const std::string &tag, TagAttrs &m);
     bool TagAutoModeEvent(const std::string &tag, TagAttrs &m);
     bool TagKeyConfig(const std::string &tag, TagAttrs &m);
+    bool TagAvoid(const std::string &tag, TagAttrs &m);
     bool TagClickWait(const std::string &tag, TagAttrs &m);
+    bool TagAutoSave(const std::string &tag, TagAttrs &m);
+    bool TagExkeyRaw(lua_State *L);
+    bool TagVideoFinish(const std::string &tag, TagAttrs &m);
     bool TagCallLua(const std::string &tag, TagAttrs &m);
     bool TagSetOnPush(const std::string &tag, TagAttrs &m);
     bool TagSoundFinish(const std::string &tag, TagAttrs &m);
@@ -328,6 +383,13 @@ private:
     bool TagTakeSs(const std::string &tag, TagAttrs &m);
     bool TagSaveSs(const std::string &tag, TagAttrs &m);
     bool TagWt(const std::string &tag, TagAttrs &m);
+    bool TagSysSave(const std::string &tag, TagAttrs &m);
+    bool TagGoTitle(const std::string &tag, TagAttrs &m);
+    bool TagPlatformNoOp(const std::string &tag, TagAttrs &m);
+    bool TagCaption(const std::string &tag, TagAttrs &m);
+    bool TagMouse(const std::string &tag, TagAttrs &m);
+    bool TagFile(const std::string &tag, TagAttrs &m);
+    bool TagDebugPrint(const std::string &tag, TagAttrs &m);
     bool TagNoOp(const std::string &tag, TagAttrs &m);
     // audio (lua_tags_audio.cpp)
     bool TagAudio(const std::string &tag, TagAttrs &m);
@@ -356,6 +418,9 @@ private:
     bool TagProhibitRaw(lua_State *L);
     bool TagWordpartsRaw(lua_State *L);
     bool TagIndentRaw(lua_State *L);
+    void AppendPageTag(const std::string &layer, const std::string &token);
+    std::string FontTagToken(const std::map<std::string, std::string> &attrs) const;
+    void SetPseudoArray(const std::string &name, const std::vector<std::string> &values);
     bool TagFont(const std::string &tag, TagAttrs &m);
     bool TagFontDefault(const std::string &tag, TagAttrs &m);
     bool TagFontInit(const std::string &tag, TagAttrs &m);
@@ -402,9 +467,31 @@ private:
     int tag_filter_ref_ = -2;   // LUA_NOREF
     static int l_overrideKey(lua_State *L);
     void DispatchFrameInput();
-    void DispatchClick(float x, float y, bool allow_fallback);
-    void AdvanceByInput();
+    void DispatchClick(float x, float y, bool allow_fallback, bool physical);
+    // physical = pointer/raw click; a script-injected dummy Decide must not
+    // cancel auto mode (core keys stopbyclick on physical clicks only).
+    void AdvanceByInput(bool physical = false);
     void SetAutoMode(bool enabled);
+    void SetCommandSkip(bool enabled);
+    void SetControlSkip(bool enabled);
+    // keyconfig role dispatch (core parity): role → keys, with the core
+    // default Windows map when a role was never configured. An explicit empty
+    // `keys=""` disables the role instead of falling back to the default.
+    std::set<int> RoleKeys(int role) const;
+    bool RoleHasKey(int role, int key) const;
+    // `roles` is the keymap as it was at the start of the frame's input
+    // dispatch. A setonpush callback may synchronously reconfigure roles (e.g.
+    // start skip and map the same key to role 13 as the stop key); that new
+    // mapping must apply to the next physical edge, not the edge that just
+    // started the mode.
+    void DispatchKeyRoles(const std::map<int, std::set<int>> &roles);
+    void ToggleHideMode();
+    void EnterHideMode();
+    void ExitHideMode();
+    void SetAvoid(bool enabled);
+    // Reading a slot leaves transient playback modes disabled (no callbacks).
+    void ResetControlModesForLoad();
+    void EvaluateSkipControl();
     void FireNamedEvent(const std::string &key);
     void UpdateVideos();
     void UpdateEmotes();
@@ -414,6 +501,9 @@ private:
     static int l_getEmoteVersion(lua_State *L);
     static int l_enqueueTag(lua_State *L);
     static int l_random(lua_State *L);
+    // Engine-owned s.* values that must never be shadowed by persisted script
+    // variables (savepath, screen size, platform/version, status.*).
+    static bool IsManagedSysKey(const std::string &name);
     static int l_getScriptStack(lua_State *L);
     static int l_getScriptWaitReason(lua_State *L);
     static int l_getScriptStatus(lua_State *L);
@@ -422,6 +512,13 @@ private:
     static int l_getFrameNumber(lua_State *L);
     static int l_getTouchPoint(lua_State *L);
     static int l_setFlickSensitivity(lua_State *L);
+    // e:setMasterVolume / setBgmVolume / setSeVolume / setVoiceVolume / exit
+    static int l_setMasterVolume(lua_State *L);
+    static int l_setBgmVolume(lua_State *L);
+    static int l_setSeVolume(lua_State *L);
+    static int l_setVoiceVolume(lua_State *L);
+    static int l_exit(lua_State *L);
+    static int l_restoreFontCache(lua_State *L);
     static int l_getScriptBlock(lua_State *L);
     static int l_lyevent(lua_State *L);
     bool PushGlobalFn(const std::string &fn, bool quiet);
@@ -435,6 +532,24 @@ private:
     static int l_allkeyoff(lua_State *L);
 
     static LuaEngine *Self(lua_State *L);
+
+    // ---- audio volume API + video-finish/unknown-tag audit helpers ----
+    // kind: 0 master, 1 bgm, 2 se, 3 voice. Values clamp to 0..1 like core.
+    void SetAudioVolume(int kind, double value);
+    // master * (bgm|se|voice) for a logical channel ("bgm" is always BGM;
+    // other channels follow the voice_channels_ classification).
+    double ChannelVolumeMultiplier(const std::string &channel) const;
+    int ScaleGain(int gain, double multiplier) const;
+    // Retarget currently playing channels after a volume setter changes.
+    void ReapplyChannelVolumes();
+    // [autosave allow=2] hook: save the __Autosave.dat checkpoint at input wait.
+    void MaybeAutosaveOnInputWait();
+    // [autosave allow=1] hook: save __Autosave.dat before the engine exits.
+    void MaybeAutosaveOnExit();
+    void MaybeAutosaveOnLifecycle(const char *reason);
+    void ReportUnknownTag(const std::string &tag);
+    // True when the framework tag-filter table registers a handler for tag.
+    bool TagFilterHandles(const std::string &tag);
 
     // Magic path registry (e:setMagicPath{"bg", "background"}): a pack path
     // starting with ":word/rest" resolves to "<registered>/rest" (official
@@ -486,12 +601,53 @@ private:
     bool auto_allowed_ = true, auto_enabled_ = false;
     bool auto_stop_click_ = true, auto_stop_stop_ = true;
     std::vector<std::string> auto_sync_se_;
+    // Channels whose latest playback tag was a voice tag. With an empty
+    // [automode syncse=] list, auto waits while any of these is playing
+    // (core automode_sync_ready fallback); SE/BGM channels do not block it.
+    std::map<std::string, bool> voice_channels_;
+    uint64_t voice_serial_ = 0;   // auto id for [voice] without id=
     AutoReadTimer auto_timer_;
+    ReadHistory read_history_;
+    bool read_history_dirty_ = false;
+    bool already_read_enabled_ = true;
+    bool skip_allowed_ = true;
+    bool skip_unread_ = false;
+    bool command_skip_ = false;
+    bool control_skip_ = false;
+    bool page_has_text_ = false;
+    bool page_has_gated_read_ = false;
+    bool page_was_read_ = false;
+    // Native history: per-message-layer tags for the current page, moved to
+    // backlog_pages_ on [rp] when writebacklog mode and backlog allow permit.
+    std::map<std::string, std::vector<std::string>> page_tags_;
+    struct BacklogPage {
+        std::vector<std::string> tags;
+        std::string font;  // page-start font token when includefont is on
+    };
+    std::vector<BacklogPage> backlog_pages_;
+    bool write_backlog_ = false;
+    bool backlog_allowed_ = true;
+    bool backlog_include_font_ = true;
+    std::string last_print_script_;
+    uint32_t last_print_pos_ = 0;
+    bool last_print_valid_ = false;
+    bool last_print_was_read_ = false;
     std::map<std::string, std::vector<std::pair<std::string, std::string>>> auto_events_;
     // Generic setonX/delonX registry for handler kinds without dedicated state
     // (backlog/commandskip/controlskip/dirchg/hide/windowbutton ...).
     std::map<std::string, std::vector<std::pair<std::string, std::string>>> named_events_;
-    bool hidden_ = false;   // [hide] state (fires onhidein/onhideout)
+    // [hide] config + live hide mode. Role 3/4 (or [exec command=hide])
+    // temporarily hides the message layer and the configured window list,
+    // recording which of them were visible before hiding.
+    bool hide_allowed_ = true;
+    std::vector<std::string> hide_window_;
+    std::vector<std::pair<std::string, bool>> hidden_layers_;
+    bool hide_active_ = false;
+    // [avoid] config + role 15/16 state. The host owns the overlay/mute; the
+    // engine tracks the role state and exposes status.avoid to scripts.
+    std::string avoid_file_;
+    int avoid_windowbutton_ = 0;
+    bool avoid_active_ = false;
     // KrKr2-Next: [wait se=N] — released when voice N stops (or by input).
     bool se_wait_ = false;
     std::string wait_se_key_;
@@ -499,9 +655,34 @@ private:
     std::map<std::string, std::string> onsoundfinish_;
     // A [trans] tag began a transition; its following wait gates on animation.
     bool transition_wait_ = false;
+    // [trans input=] policy (0 never, 1 default, 2 only while skipping) and
+    // whether the current timed wait is a transition wait.
+    int transition_input_ = 1;
+    bool transition_waiting_ = false;
     // audio backend (splay/seplay/voplay) — non-owning (EngineContext owns)
     Audio *audio_ = nullptr;
     AudioChannels *sounds_ = nullptr;
+    // e:set*Volume API state, independent of the framework's s.* variables.
+    // Defaults keep every legacy gain byte-identical.
+    double master_volume_ = 1.0, bgm_volume_ = 1.0, se_volume_ = 1.0,
+           voice_volume_ = 1.0;
+    // Script-requested (unscaled) target gain per logical channel so a later
+    // volume change can retarget a track that is already playing.
+    std::map<std::string, int> channel_base_gain_;
+    // [autosave]: 0 disabled (startup default), 1 lifecycle, 2 input waits.
+    int autosave_allow_ = 0;
+    bool autosave_nodir_logged_ = false;
+    // [exkey] button filter; non-empty while waiting for those key codes.
+    std::set<int> key_wait_buttons_;
+    std::map<std::string, VideoFinishHandler> videofinish_;
+    std::set<std::string> unknown_tags_;          // unknown-tag WARN dedup
+    std::set<std::string> platform_noop_logged_;  // slider/statusbar log dedup
+    std::set<std::string> file_warned_;           // unsupported [file] command dedup
+    std::set<std::string> restore_font_cache_logged_;
+    std::string caption_;                         // [caption] last title
+    int mouse_hidden_ = 0;                        // [mouse hide=] state
+    int mouse_autohide_ms_ = 0;                    // [mouse autohide=] state
+    bool mouse_hide_logged_ = false;
     std::map<std::string, std::unique_ptr<VideoPlayer>> videos_;
     // E-mote layers by id (e:createEmoteLayer); ticked every frame, never
     // auto-expired (the model's base motion keeps them animating).
@@ -539,6 +720,7 @@ private:
     std::string glyph_message_layer_;  // message layer selected at [glyph] time
     void HomeGlyph();                  // [glyph homing=1] follow the text pen
     bool link_active_ = false, link_enabled_ = true;   // [link]/[linkdisable]
+    bool page_has_choice_ = false;                      // link choice on this page
     std::string link_file_, link_label_;
     std::chrono::steady_clock::time_point wait_until_;
     std::set<std::string> seen_tags_;                   // first-occurrence tag trace

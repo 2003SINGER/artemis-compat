@@ -165,3 +165,27 @@ ctest --test-dir build -j2 --output-on-failure
 ```
 
 WSL Linux 上的组合提交 `87f0fa6` 通过 38/38 项 CTest。启动跳转与旧脚本变量默认值的实验留在本地。此处未验证 X55 真机的正文显示、菜单布局和完整存读档流程。
+
+## 便携运行与测试
+
+`Game → common → platform → device` 的有序资源覆盖层、显式存档目录、Unicode/空格绝对路径和多实例隔离由引擎侧 `PortableLayout` / `EngineContext::OpenPortable` 提供；`artc drive --portable-root` 可直接用于 WSL/桌面回归。
+
+接口、日志与验证见 [docs/portable-runtime.md](docs/portable-runtime.md)；Mac 宿主接入约定见 [docs/mac-portable-integration.md](docs/mac-portable-integration.md)。`docs/art3m1s-core-diff.md` 记录与 art3m1s-core 的 12 领域能力差分（仅设计参考，MPL-2.0 代码未复制/链接）。
+
+本轮 WSL/X55 回归结果与未解决项见 [docs/verification-20270102.md](docs/verification-20270102.md)；可独立上游的提交拆分见 [docs/upstream-pr-candidates.md](docs/upstream-pr-candidates.md)。
+
+### feat/portable-runtime 合并记录（2027-01-02）
+
+`dev/macos-portable` 已合并 `feat/portable-runtime`（tag `mac-validation-20270102`，合并前 tip `ecb0bb8`）。合并同时保留：
+
+- 新分支的引擎侧能力：有序资源覆盖层、`HostVfs`、读写历史（`aread_compat.dat`）、统一启动队列、HLSL→ESSL 完整翻译、字体缓存与 SDL2 音频等。
+- 本分支的 macOS 交付：`artemis-mac` 宿主、便携 App 构建器、严格参数 Launcher、诊断/`Save-test` 模式、悬停修复与 `e:convertEncoding` 等。
+
+冲突处理要点：
+
+- `EngineContext`：采用新分支的统一启动流程（`BootFramework` 在命令边界处理排队 tag，并在首个 wait 处停止，交由宿主帧循环继续）；保留 macOS 宿主使用的两参数签名，`scheduled_boot` 仅作源码兼容。旧的 scheduled-boot 测试保留并通过，Kissrim/HARUKAZE 的隐藏诊断启动与截图已验证。
+- `PackManager` / `HostVfs`：以新分支的 overlay → pack → loose 解析及只读保护为基底；把 `loose_first` 加入 `HostVfs::Provider`，并在 overlay 之后、pack 之前优先 loose 文件，保持 HARUKAZE/Kissrim 的 `--loose-first` 本地资源覆盖与符号链接限制。`Stat`/`List`/`ReadRange` 等查询遵循同一顺序。
+- `e:convertEncoding`：保留本分支支持 CP932/UTF-8/UTF-16、非法输入返回 nil 的实现（新分支原实现仅覆盖 CP932/UTF-8）；补充空 `from` 时的 UTF-8/CP932 自动探测，以兼容新分支的回归测试。
+- HLSL：采用新分支的完整翻译器；双 UV effect 用例改为校验新翻译器的等价输出（out 变量声明、`texture2D` 采样与 `gl_FragColor` 赋值），不再依赖旧版字符串形态。
+
+合并后在 macOS 上以 `ARTC_BUILD_MAC_HOST=ON`、`ARTC_BUILD_TESTS=ON` 重建：**ctest 51/51 通过**（合并前 46 项，新增 5 项并保留全部既有测试）。新 `artemis-mac` 对 HARUKAZE、Kissrim 各做 300 帧隐藏诊断：exit 0、0 个屏幕窗口、普通 `--save-dir` 未创建，仅测试存档目录收到写入；第 300 帧隐藏截图与合并前运行时逐字节相同。正式 App 仍未替换为合并后的 `artemis-mac`。

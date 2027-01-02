@@ -63,10 +63,12 @@ jni / host（宿主壳）
   同类共享参数的标签组照此办理，不逐个拆。
 - **门控语义必须保持**：原链中位于 compositor 块内的 tag（print/chgmsg/
   calllua/setonpush 等）handler 必须自带 `if (!compositor_) return false;`。
-- click-wait 集合只有 `@` / `p` / `clickwait`；`rp` **不得**加入（官方定义
-  为翻页标签，误当等待会每段死锁）。
-- 未注册 tag 走静默 no-op + `tag[trace]` 首见日志（M0 发现机制），不要
-  添加 UNIMPLEMENTED 报错。
+- click-wait 集合是 `@` / `p` / `clickwait`（core 的 `[wt0]` Generic0 也映射到
+  同一等待）；`rp` **不得**加入（官方定义为翻页标签，误当等待会每段死锁）。
+- 未注册 tag 走静默 no-op + `tag[trace]` 首见日志；native 分派链末尾对真正
+  未被 raw/exact handler、`seton*/delon*` 前缀族、Lua 全局或框架 tag filter
+  认领的名字每名 `WARN unknown native tag: <name>` 一次（Lua `e:tag` 与 runner
+  共用）。不要添加 UNIMPLEMENTED 报错。
 
 ## 4. 渲染与 GL 资源
 
@@ -76,13 +78,22 @@ jni / host（宿主壳）
   （无条件编译，缓存单元 GL-free、可无上下文回归测试）；`STB_IMAGE_IMPLEMENTATION`
   在 compositor.cpp GL 段。新增 stb 使用遵守同一归属，不得重复实例化。
 - **glyph cache**（`render/glyph_atlas.{h,cpp}`）：
-  - key = (glyph index, stbtt scale, outline, fill color, outline color)；
-    一期颜色计入 key，命中率数据决定是否做 coverage/颜色解耦二期。
+  - key = (face, glyph index, stbtt scale, outline)；fill/outline 颜色只在
+    绘制时由 coverage shader 应用，不再占 cell。`Key` 末尾保留
+    `color/outline_color` 字段（旧 5 字段初始化仍可编译），比较时忽略。
+  - 页像素是颜色无关的 coverage：R=fill、G=outline/edge、A=fill+edge、B=0；
+    主 shader 仅在 glyph 批次（`u_use_coverage=1`）按每顶点 fill/outline
+    RGB 重建颜色，普通纹理/场景合成路径不变。
   - 页 1024×1024，水位 6 页：超限整体回收重建（`WasReset()` 通知调用方
     丢弃旧 Entry 拷贝）。SetText 的双尝试循环处理回收重试，单文本超预算
     才返回 false（等价旧退化失败）。
-  - **失效点**：`LoadFont`（换字体→glyph index 全变）与 `ReleaseGl`
-    （GL 丢失）都会 `DropGlyphGl()`；新增缓存消费路径必须接入这两个钩子。
+  - **per-face 缓存**：`Compositor` 按解析后的实际 pack 路径缓存多个 face
+    （`font_faces_`），face 单调 id 进入 atlas key。`LoadFont` 切换缓存 face
+    不再清图集；只有 `ReleaseGl`（GL 丢失）和 `InvalidateFontCache`
+    （`e:restoreFontCache`）丢弃页/布局。缺失的 `-medium`/`_medium` face
+    依次回退 `regular`、`bold`（`FontFallbackCandidates` 纯函数可测）。
+  - `InvalidateFontCache()` 还会清空引用旧图集的文本层布局，之后 `LoadFont`/
+    `SetText` 按需重建；face id 不复用。新增缓存消费路径必须接入这些钩子。
   - GL 侧：页纹理按 generation 增量上传（`GlyphPageTexture`）——重复文本
     零栅格化、零合成、零上传。
 - **Android 窗口与 GL 生命周期分离**：普通窗口 surface 丢失时，将现有 EGL
@@ -92,6 +103,10 @@ jni / host（宿主壳）
   显式 `[reset]`/退出仍释放资源；任何新持久 GL 资源必须接入 `ReleaseGl`。
 - 文本层不再持有 per-SetText 纹理（`l.texture == 0`，glyph 引用共享图集页）；
   判定「层是否有内容」用 `!l.texture && l->glyphs.empty()`，不能只看 texture。
+- 消息层真实度量：`Compositor::TextMetricsForLayer(id, &out)` 返回
+  width/height/line_width（含 outline 边距）；`var system=get_message_layer_*`
+  在 GL 布局可用时使用它，headless 无光栅器时仅 height 回退到最近 font tag
+  高度，width/line_width 为 0。
 
 ## 5. pf8 包读取
 

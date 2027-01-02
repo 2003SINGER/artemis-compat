@@ -30,6 +30,11 @@ struct TextGlyph {
     float x = 0, y = 0, w = 0, h = 0;
     float u0 = 0, v0 = 0, u1 = 0, v1 = 0;
     uint32_t tex = 0;   // glyph-atlas page texture (persistent cache)
+    // Straight-alpha 0xRRGGBB colors applied by the coverage shader from the
+    // color-free atlas cell (R = fill coverage, G = outline coverage). Ruby
+    // glyphs carry the same style colors as their base text.
+    uint32_t fill_color = 0xffffff;
+    uint32_t outline_color = 0;
     double start_ms = 0;
     size_t order = 0;
 };
@@ -73,17 +78,89 @@ struct Layer {
     // End-of-text pen in texture space (where the next character would go),
     // recorded by SetText. [glyph homing=1] parks the click-wait glyph here.
     float text_pen_x = 0, text_pen_y = 0;
+    // Width of the last laid-out line including the glyph effect padding
+    // (outline*2); 0 for a layer without a real text layout. Reported by
+    // TextMetricsForLayer as the "last line width" query.
+    float text_line_width = 0;
+    // True only after SetText produced a real glyph layout (GL renderer).
+    // The headless host mock keeps this false so TextMetricsForLayer stays
+    // invalid and callers keep the font-tag height fallback.
+    bool text_laid_out = false;
     // Optional warped triangle list (interleaved x,y,u,v in layer-local
     // pixels); when non-empty the layer is drawn as triangles instead of a quad
     // (E-mote per-icon mesh warp).
     std::vector<float> mesh;
     // Semantic sources retained for ARCV v2 reconstruction (never GL handles).
     std::string source_file;
+    // [lyc mask=] resolved grayscale mask path (empty = no mask). The texture
+    // bound to this layer already includes the mask; source_file stays the
+    // original base image so reloads and ARCV can recreate the combination.
+    std::string mask_file;
+    // [lyedit] CPU pixel-edit state. Only layers that actually received an
+    // edit allocate pixels; source_file remains the unedited base image.
+    std::vector<uint8_t> edit_pixels;
+    int edit_w = 0, edit_h = 0;
+    // Ordered replay steps for ARCV capture/restore (one per applied edit).
+    struct EditStep {
+        std::string mode, color, file;
+        int left = 0, top = 0;
+    };
+    std::vector<EditStep> edit_steps;
     float text_size = 0;
     uint32_t text_color = 0;
     float text_wrap_width = 0;
     std::map<std::string, std::string> text_style;
     std::vector<TextRuby> text_ruby;
+};
+
+// ---- GL-free layer image operations (also exercised by headless tests) ----
+// [lyc mask=] — multiply each image pixel's alpha by the same-size mask's red
+// channel (white = opaque). Both buffers are RGBA8. Returns false, leaving
+// `image` untouched, when the sizes differ or a buffer is malformed.
+bool CompositeLayerMask(std::vector<uint8_t>& image, int width, int height,
+                        const std::vector<uint8_t>& mask, int mask_width,
+                        int mask_height);
+// [lyedit] — apply one CPU pixel mode in place to RGBA8 pixels. `color`
+// accepts RRGGBB/AARRGGBB for add/multiply; `overlay` is an RGBA8 image for
+// blend placed at (left, top). Returns false without modifying pixels for an
+// unknown mode, malformed buffers or a missing blend overlay.
+bool ApplyLayerEdit(std::vector<uint8_t>& pixels, int width, int height,
+                    const std::string& mode, const std::string& color,
+                    const std::vector<uint8_t>& overlay, int overlay_width,
+                    int overlay_height, int left, int top);
+
+// ---- font face resolution (pure helpers; also regression-tested headless) ----
+// Requested faces ending in `-medium` / `_medium` (case-insensitive, before
+// the extension) fall back to `regular` then `bold` in the same family. The
+// returned paths keep the requested directory, family casing, separator and
+// extension; the requested face itself is not included. Non-medium faces,
+// and names without the separator form, yield an empty list.
+//   "font/sourcehansans-medium.otf" -> {"font/sourcehansans-regular.otf",
+//                                      "font/sourcehansans-bold.otf"}
+//   "dir/Foo_Medium.otf"            -> {"dir/Foo_regular.otf",
+//                                      "dir/Foo_bold.otf"}
+std::vector<std::string> FontFallbackCandidates(const std::string& file);
+// The requested face followed by FontFallbackCandidates(file): the order
+// Compositor::LoadFont probes in the pack chain. The existing requested face
+// always wins, so no fallback happens while the primary file is present.
+std::vector<std::string> FontLoadCandidates(const std::string& file);
+// First path among FontLoadCandidates(file) for which `exists` is true, or ""
+// when none exists. `exists` is typically a pack probe; the helper itself
+// touches no pack and is safe to call headless.
+std::string ResolveFontFacePath(const std::string& file,
+                                const std::function<bool(const std::string&)>& exists);
+
+// Actual metrics of the active message-layer text as laid out by SetText.
+// width/height are the layer's text rectangle (tex_w/tex_h, including the
+// outline*2 border); line_width is the last laid-out line including the same
+// outline*2 padding, so a single unaligned unwrapped line has
+// line_width == width. valid is false when the layer has no laid-out text
+// (callers fall back to the font-tag height approximation).
+struct TextMetrics {
+    float width = 0;
+    float height = 0;
+    float line_width = 0;
+    bool valid = false;
 };
 
 class Compositor {
@@ -99,7 +176,18 @@ public:
     void SetProhibitRules(const std::string& head, const std::string& foot);
     void SetWordparts(const std::string& parts);
     void SetIndentRules(const std::string& pair, int range, bool nest);
-    bool LoadImage(const std::string &id, const std::string &file);
+    // `mask` (non-empty) is the [lyc mask=] grayscale mask for this image. An
+    // empty mask keeps a layer's existing mask; [lyprop mask=""] clears it.
+    bool LoadImage(const std::string &id, const std::string &file,
+                   const std::string &mask = std::string());
+    // [lyedit] — permanently process the layer's current CPU pixels in place.
+    // mode = negative/gray/sepia/add/multiply/blend; color = RRGGBB or
+    // AARRGGBB for add/multiply; file = RGBA overlay for blend at (left, top).
+    // Returns false with a diagnostic when the mode or source pixels are
+    // unavailable; on failure nothing changes.
+    bool EditLayerPixels(const std::string &id, const std::string &mode,
+                         const std::string &color, const std::string &file,
+                         int left, int top);
     bool LoadShader(const std::string& id, const std::string& file);
     // [lyrename id=… to=…] — move a layer's state to a new id.
     bool RenameLayer(const std::string& id, const std::string& to);
@@ -147,6 +235,13 @@ public:
     // Load a TTF/OTF from the pack chain (font/xxx.ttf in game data).
     bool LoadFont(const std::string &file);
     bool FontReady() const { return font_ready_; }
+    // Drop every cached font face and the glyph atlas/pages (including GL
+    // page textures), e.g. for e:restoreFontCache. Text layers whose glyphs
+    // referenced the atlas are cleared (the next LoadFont + SetText rebuilds
+    // them), matching the atlas-eviction path. Safe before Init or without a
+    // GL context/headless build; idempotent. Face ids keep increasing, so a
+    // rebuilt face can never alias cells/pages from before the invalidation.
+    void InvalidateFontCache();
     // Rasterize a UTF-8 string into a single RGBA texture and put it on a
     // layer (message-layer style). color = 0xRRGGBB. Returns false when no
     // font is loaded. An empty string clears the existing text texture.
@@ -154,6 +249,10 @@ public:
                  uint32_t color, float wrapWidth = 0,
                  const std::map<std::string, std::string>& style = {},
                  const std::vector<TextRuby>& ruby = {});
+    // Real layout metrics for a text layer (e.g. the active message layer).
+    // Fills *out and returns true only when `id` names a layer with laid-out
+    // text; otherwise *out is reset to all-zero/invalid and false is returned.
+    bool TextMetricsForLayer(const std::string& id, TextMetrics* out) const;
     void SetTextTween(const std::string& id, const std::map<std::string, std::string>& attrs);
     void SetMessageLayered(const std::string& id, bool layered);
     // [glyph homing=1] — move the glyph layer so its origin sits at the
@@ -248,6 +347,7 @@ public:
         float left = 0, top = 0;      // stored relative offsets
         float width = 0, height = 0;  // display size in stage units
         bool draggable = false;
+        bool visible = false;         // stored visibility (lyprop visible)
         bool has_dragarea = false;
         float drag_l = 0, drag_t = 0, drag_r = 0, drag_b = 0;
         float xscale = 100, yscale = 100;  // stored local scale, percent
@@ -271,6 +371,11 @@ public:
     // ReleaseGl) so the bridge can skip the expensive frame readback when
     // nothing changed since the last presented frame.
     uint64_t Revision() const { return revision_; }
+    // Monotonic count of SetText calls, used by the host to yield script
+    // stepping after a heavy text update so per-glyph timing starts cleanly.
+    uint64_t TextSerial() const { return text_serial_; }
+    // True when the host has a GL scene that Snapshot() can read back.
+    bool CanSnapshot() const { return gl_ready_; }
 
     // ---- KrKr2-Next: tweens ([lytween]) and transitions ([trans]) ----
     // Time base: milliseconds on a monotonic clock supplied by the host
@@ -308,6 +413,8 @@ public:
     bool BeginTransition(double now_ms, int time_ms, const std::vector<uint8_t> &rule,
                          int rule_w, int rule_h, int vague);
     bool TransitionActive() const { return trans_active_; }
+    // [trans type=0] — finish/cancel any transition without starting a new one.
+    void CancelTransition() { trans_active_ = false; }
     // Remaining transition time (ms). The kernel's wt holds the script for the
     // transition only — unrelated long tweens (a slow background pan started
     // under the trans) keep running while the dialogue continues.
@@ -377,10 +484,16 @@ private:
     DrawOrderScratch draw_order_scratch_;
     double PendingAnimationMsImpl(double now_ms, bool blocking_only) const;
     uint64_t revision_ = 0;
+    uint64_t text_serial_ = 0;
     struct GlProgram {
         uint32_t program = 0;
         int a_pos = -1, a_uv = -1, a_opacity = -1;
+        // Per-glyph coverage colors (straight RGB): fill and outline.
+        int a_fill = -1, a_outline = -1;
         int u_screen = -1, u_tex = -1, u_alpha = -1, u_top_down = -1;
+        // 1 for glyph-atlas batches (R=fill, G=outline, A=coverage), 0 for
+        // ordinary image/mesh/scene quads (plain straight RGBA texture).
+        int u_use_coverage = -1;
     };
     struct TransProgram {
         uint32_t program = 0;
@@ -405,6 +518,13 @@ private:
     bool InitGl();
     bool ContainsPoint(const Layer& layer, float x, float y) const;
     uint32_t CreateTexture(const uint8_t *pixels, int w, int h);
+    // Decode a pack/save image to RGBA8 (extension search shared by lyc,
+    // lyc mask and lyedit). Logs a diagnostic and returns false on failure.
+    bool DecodeImageFile(const std::string &file, int &w, int &h,
+                         std::vector<uint8_t> &rgba);
+    // Rebuild a layer's bound texture from its base file, including any
+    // active lyedit result or grayscale mask. Keeps the old texture on failure.
+    bool RebuildLayerImage(uint32_t index);
     void DrawTransitionOverlay();
     void CaptureFrame();
     static bool ApplyParam(Layer &l, const std::string &param, float value);
@@ -475,11 +595,29 @@ private:
     std::function<void()> present_cb_;
     std::set<std::string> dumped_;   // one-shot rect dump
 
-    // font state (stbtt_fontinfo is heap-pimpl'd to keep this header lean)
-    std::vector<uint8_t> font_data_;
-    std::string font_path_;
+    // Font face cache, keyed by the actual resolved pack path (the candidate
+    // LoadFont settled on). Each face owns its bytes and heap stbtt_fontinfo
+    // so the atlas can keep cells for every face; switching back to a cached
+    // face only changes the active id, never the glyph atlas. stbtt_fontinfo
+    // is pimpl'd to keep this header lean.
+    struct FontFace {
+        std::vector<uint8_t> data;
+        void *info = nullptr;   // heap stbtt_fontinfo
+        int id = 0;             // atlas face dimension
+    };
+    std::map<std::string, FontFace> font_faces_;
+    // Requested face path -> actual resolved pack path. Caches a fallback
+    // decision so repeated [font] requests for a missing -medium face do not
+    // re-probe the pack chain or re-log the fallback on every message.
+    std::map<std::string, std::string> font_resolved_;
+    int font_face_id_ = 0;      // atlas face id of the active face (0 = none)
+    int font_face_id_sequence_ = 0;  // monotonic id source for new faces
+    std::string font_path_;     // actual resolved path of the active face
     void *font_info_ = nullptr;
     bool font_ready_ = false;
+    // Free every cached face and clear the active font. GL loss (ReleaseGl)
+    // only drops the atlas/pages; face bytes survive for re-selection.
+    void ClearFontFaces();
 
     // persistent glyph cache (see glyph_atlas.h): rasterized cells survive
     // SetText calls; the compositor owns page textures + upload generations.

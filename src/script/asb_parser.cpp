@@ -137,6 +137,10 @@ bool AsbRunner::Jump(const std::string &file, const std::string &label) {
         Log(kLogError, "asb: no pack source for jump");
         return false;
     }
+    if (event_entry_ && event_halted_ && event_wait_valid_) {
+        event_jump_label_ = label;
+        event_jump_seen_ = true;
+    }
     // A jump whose file is omitted resolves a bare label: prefer the current
     // script (official same-file semantics), then the cross-file index built
     // from the boot macro scripts. A still-unresolved target with no script
@@ -244,6 +248,7 @@ bool AsbRunner::Call(const std::string &file, const std::string &label) {
     const size_t depth = callstack_.size();
     const bool event_wait_was_valid = event_wait_valid_;
     LuaEngine::WaitState caller_wait{};
+    bool barrier_pushed = false;
     if (push) {
         Frame frame{current_file_, resume, halted_, lua_, {}};
         // The caller's wait travels with the frame and is handed back when
@@ -257,6 +262,17 @@ bool AsbRunner::Call(const std::string &file, const std::string &label) {
             event_wait_valid_ = false;
         }
         callstack_.push_back(std::move(frame));
+        if (lua_) {
+            // Queue semantics: tags already waiting when a call starts belong
+            // to the caller's continuation. Defer them until this frame (and
+            // any nested frames) returns; tags the callee enqueues run first.
+            std::vector<LuaEngine::QueuedTag> deferred = lua_->TakeQueuedTags();
+            if (!deferred.empty()) {
+                queued_call_barriers_.push_back(
+                    {callstack_.size(), std::move(deferred)});
+                barrier_pushed = true;
+            }
+        }
     }
     const bool result = Jump(file, label);
     // Jump can fail (missing/malformed image) or accept an unresolved bare
@@ -265,6 +281,12 @@ bool AsbRunner::Call(const std::string &file, const std::string &label) {
     // Lua runs, so its re-entrant stack changes are never rolled back here.
     if (push && flow_revision_ == revision && callstack_.size() == depth + 1) {
         callstack_.pop_back();
+        if (barrier_pushed && !queued_call_barriers_.empty() &&
+            queued_call_barriers_.back().stack_depth == depth + 1) {
+            auto barrier = std::move(queued_call_barriers_.back());
+            queued_call_barriers_.pop_back();
+            if (lua_) lua_->RestoreQueuedTags(std::move(barrier.deferred));
+        }
         event_wait_valid_ = event_wait_was_valid;
         if (lua_) lua_->RestoreWait(caller_wait);
     }
@@ -286,19 +308,62 @@ bool AsbRunner::Return() {
         std::vector<uint8_t> image;
         if (!packs_ || !packs_->Read(top.file, image)) {
             Log(kLogError, "asb: cannot reload caller script: " + top.file);
+            RestoreCompletedQueuedBarriers();
             return false;
         }
-        if (!Load(image, "")) return false;
+        if (!Load(image, "")) {
+            RestoreCompletedQueuedBarriers();
+            return false;
+        }
         current_file_ = top.file;
         Log(kLogInfo, "asb: return to " + top.file + " line " + std::to_string(top.pc));
     }
-    if (top.pc >= script_.lines.size()) return false;
+    if (top.pc >= script_.lines.size()) {
+        RestoreCompletedQueuedBarriers();
+        return false;
+    }
     pc_ = top.pc;
     pc_pending_ = true;
     ++flow_revision_;
     halted_ = top.halted;
     if (top.lua) top.lua->RestoreWait(top.wait);
+    RestoreCompletedQueuedBarriers();
     return true;
+}
+
+void AsbRunner::RestoreCompletedQueuedBarriers() {
+    // A barrier is complete once the frame it was attached to (and any nested
+    // frames) has returned. Restore deferred continuation tags at the back so
+    // commands produced by the callee still execute first.
+    while (!queued_call_barriers_.empty() &&
+           queued_call_barriers_.back().stack_depth > callstack_.size()) {
+        auto barrier = std::move(queued_call_barriers_.back());
+        queued_call_barriers_.pop_back();
+        if (lua_) lua_->RestoreQueuedTags(std::move(barrier.deferred));
+    }
+}
+
+bool AsbRunner::DrainQueuedTags(LuaEngine &lua) {
+    bool processed = false;
+    while (!lua.IsWaiting() && lua.HasQueuedTag()) {
+        std::string name;
+        std::vector<std::pair<std::string, std::string>> attrs;
+        if (!lua.PopQueuedTag(&name, &attrs)) break;
+        processed = true;
+        if (name == "jump" || name == "call") {
+            std::string file, label;
+            for (const auto &kv : attrs) {
+                if (kv.first == "file") file = kv.second;
+                else if (kv.first == "label") label = kv.second;
+            }
+            Log(kLogInfo, "queued [" + name + "] file=" + file + " label=" + label);
+            if (name == "call") Call(file, label);
+            else Jump(file, label);
+        } else {
+            lua.DispatchTag(name, attrs, false);
+        }
+    }
+    return processed;
 }
 
 uint64_t AsbRunner::BeginEvent(LuaEngine& lua) {
@@ -311,16 +376,21 @@ uint64_t AsbRunner::BeginEvent(LuaEngine& lua) {
     event_halted_ = halted_;
     event_entry_ = ++next_event_;
     event_revision_ = flow_revision_;
+    event_jump_label_.clear();
+    event_jump_seen_ = false;
     return event_entry_;
 }
 
 void AsbRunner::DiscardFlow() {
     callstack_.clear();
+    queued_call_barriers_.clear();
     debug_skip_active_ = false;
     debug_skip_target_ = 0;
     event_entry_=0;
     event_wait_valid_=false;
     event_lua_=nullptr;
+    event_jump_label_.clear();
+    event_jump_seen_=false;
     ++flow_revision_;
     loaded_=false;
     halted_=true;
@@ -482,28 +552,45 @@ bool AsbRunner::RestoreFlow(const CheckpointFlow& flow, std::string& error) {
 
 void AsbRunner::EndEvent(uint64_t token) {
     if (!token || token != event_entry_) return;
+    // fn.push implementations (dialog, save, UI functions) jump through a
+    // popfuncNN thunk in script.asb. A jump to that thunk is a call into the
+    // function stack even when the event interrupted a [stop]-parked UI, so
+    // its final [return] must come back to the halted origin. Without this,
+    // QSAVE from the choice screen (script.asb *select [stop], with the
+    // choose UI's caller frame below) lets save.asb's [return] pop that
+    // caller frame and advance the story block behind the still-open choice.
+    // Other halted transfers (notably the yes/no dialog's jump to its
+    // return_ui close routine) keep the existing skip behavior below.
+    const bool keep_halted_origin =
+        event_halted_ && event_jump_seen_ &&
+        event_jump_label_.compare(0, 7, "popfunc") == 0;
     if (flow_revision_ == event_revision_) {
         // Handler made no control transfer: hand the suspended wait back.
         if (event_wait_valid_ && event_lua_) event_lua_->RestoreWait(event_wait_);
-    } else if (event_wait_valid_ && event_lua_ && !event_halted_) {
+    } else if (event_wait_valid_ && event_lua_ &&
+               (!event_halted_ || keep_halted_origin)) {
         // The handler transferred control without a call adopting the wait
         // (plain jump to a menu script): the interrupted position becomes a
         // single return frame so the target's [return] lands back here.
         // Exactly one frame is pushed, keeping the framework's
         // getScriptStack() pairing (story below menu) intact.
         //
-        // A position already halted at [stop] (event_halted_) has no
-        // continuation: the yesno dialog framework parks dialog_open at
+        // A position already halted at [stop] (event_halted_) normally has
+        // no continuation: the yesno dialog framework parks dialog_open at
         // [stop], then jumps from the click handler to dialog_close and
         // expects dialog_close's [return] to land at the real caller below
         // (adv_title's resume line). Preserving the dead frame would strand
-        // that [return] on the [stop] and freeze the runner.
+        // that [return] on the [stop] and freeze the runner. keep_halted_origin
+        // is the fn.push exception: its popfuncNN thunk is a call substitute,
+        // so the halted origin is a real continuation.
         callstack_.push_back({event_file_, event_pc_, event_halted_,
                               event_lua_, event_wait_});
     }
     // A call-transferred handler already adopted the wait into its frame.
     event_wait_valid_ = false;
     event_lua_ = nullptr;
+    event_jump_label_.clear();
+    event_jump_seen_ = false;
     event_entry_ = 0;
 }
 
@@ -663,10 +750,56 @@ bool AsbRunner::ExecuteLine(LuaEngine& lua) {
     return result;
 }
 
+bool AsbRunner::CurrentDispatchSource(std::string &script, uint32_t &pos) const {
+    if (executing_ && !dispatch_script_.empty() && dispatch_line_ > 0) {
+        script = dispatch_script_;
+        pos = dispatch_line_;
+        return true;
+    }
+    if (!loaded_ || current_file_.empty() || pc_ >= script_.lines.size()) return false;
+    script = current_file_;
+    const int ln = script_.lines[pc_].lineno;
+    pos = ln > 0 ? static_cast<uint32_t>(ln) : static_cast<uint32_t>(pc_ + 1);
+    return true;
+}
+
 bool AsbRunner::ExecuteOneLine(LuaEngine& lua) {
     if (!loaded_ || halted_ || pc_ >= script_.lines.size()) { halted_ = true; return false; }
     FlagGuard exec_guard(executing_);
     pc_pending_ = false;
+    // Capture dispatch-time source before any jump/call mutates cursor state.
+    const std::string prev_dispatch_script = dispatch_script_;
+    const uint32_t prev_dispatch_line = dispatch_line_;
+    if (!callstack_.empty() && callstack_.back().macro_scope) {
+        const auto &top = callstack_.back();
+        if (!top.site_script.empty() && top.site_pos > 0) {
+            dispatch_script_ = top.site_script;
+            dispatch_line_ = top.site_pos;
+        } else {
+            // Restored/legacy frame without a captured site: derive a stable
+            // 1-based instruction position from the non-macro caller's resume
+            // cursor. (f.pc is already the next instruction after the call.)
+            for (size_t i = callstack_.size(); i > 0; --i) {
+                const auto &f = callstack_[i - 1];
+                if (!f.macro_scope && !f.file.empty()) {
+                    dispatch_script_ = f.file;
+                    dispatch_line_ = static_cast<uint32_t>(f.pc);
+                    break;
+                }
+            }
+        }
+    } else {
+        dispatch_script_ = current_file_;
+        const int cur_ln = script_.lines[pc_].lineno;
+        dispatch_line_ = cur_ln > 0 ? static_cast<uint32_t>(cur_ln) : static_cast<uint32_t>(pc_ + 1);
+    }
+    struct DispatchRestore {
+        std::string &s;
+        uint32_t &l;
+        std::string os;
+        uint32_t ol;
+        ~DispatchRestore() { s = std::move(os); l = ol; }
+    } dispatch_restore{dispatch_script_, dispatch_line_, prev_dispatch_script, prev_dispatch_line};
     const uint64_t before = flow_revision_;
     const AsbLine line = Current(); // callbacks can replace script_ in this call
     auto attr = [&](const char* name) { return Attr(line, name); };
@@ -692,11 +825,15 @@ bool AsbRunner::ExecuteOneLine(LuaEngine& lua) {
         params.reserve(line.attrs.size());
         for (const auto &kv : line.attrs)
             params.emplace_back(kv.first, lua.ResolveValue(kv.second));
-        lua.CallEvent(attr("function"), params, false);
+        // The function name itself may be indirect (`function="$t.lua"`):
+        // framework dialogs set t.lua and jump to a shared return_ui stub.
+        lua.CallEvent(lua.ResolveValue(attr("function")), params, false);
     }
     else if (line.command == "jump" || line.command == "call") {
-        const std::string file = attr("file").empty() ? current_file_ : attr("file");
-        const bool ok = line.command == "call" ? Call(file, attr("label")) : Jump(file, attr("label"));
+        const std::string file = attr("file").empty()
+            ? current_file_ : lua.ResolveValue(attr("file"));
+        const std::string label = lua.ResolveValue(attr("label"));
+        const bool ok = line.command == "call" ? Call(file, label) : Jump(file, label);
         if (!ok) Halt();
         return ok;
     } else if (line.command == "stop" && line.attrs.empty()) {
@@ -742,12 +879,18 @@ bool AsbRunner::ExecuteOneLine(LuaEngine& lua) {
             if (macro_file.empty()) macro_file = current_file_;
             lua.PushVarScope(line.attrs);
             const size_t depth = callstack_.size();
+            const std::string site_script = dispatch_script_;
+            const uint32_t site_pos = dispatch_line_;
             if (!Call(macro_file, line.command)) {
                 lua.PopVarScope();
                 Halt();
                 return false;
             }
-            if (callstack_.size() > depth) callstack_.back().macro_scope = true;
+            if (callstack_.size() > depth) {
+                callstack_.back().macro_scope = true;
+                callstack_.back().site_script = site_script;
+                callstack_.back().site_pos = site_pos;
+            }
             return true;
         }
         lua.DispatchTag(line.command, line.attrs);

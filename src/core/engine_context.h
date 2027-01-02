@@ -18,6 +18,7 @@
 
 #include <memory>
 #include "pack/pack_manager.h"
+#include "pack/portable_layout.h"
 #include <string>
 #include <vector>
 
@@ -51,6 +52,18 @@ public:
     bool Open(const std::string &data_dir, const std::string &os_id,
               const std::vector<uint8_t> &explicit_key, const std::string &save_dir,
               const PackManager::FileProvider &provider);
+    bool Open(const std::string &data_dir, const std::string &os_id,
+              const std::vector<uint8_t> &explicit_key, const std::string &save_dir,
+              const PackManager::FileProvider &provider,
+              const std::vector<PackManager::Overlay> &overlays);
+
+    // Portable game root (Game/Save/Patches). The launcher chooses platform,
+    // device and (optionally) explicit patch_dirs; the engine composes the
+    // ordered read-only overlay Game -> common -> platform -> device and
+    // keeps Save outside Game. Logs the effective layers and save location.
+    bool OpenPortable(const PortableOptions &options, const std::string &os_id,
+                      const std::vector<uint8_t> &explicit_key = {});
+    const PortableLayout *portableLayout() const { return portable_layout_.get(); }
 
     // Phase 2 (GL context must be current when `with_compositor`): compositor
     // GL Init + Lua session. Safe to call again after ResetSession() (compositor
@@ -61,12 +74,14 @@ public:
     // DebugBridge bootstrap, which has no GL context.
     bool Start(bool with_compositor = true);
 
-    // Phase 3: create the AsbRunner, run system/first.iet and wire
-    // jump/call/stop to it. Requires Start().
-    // `drain_boot_queue` runs the CLI harness' historical post-boot drain:
-    // queued boot *jumps* (the game_start entry) execute immediately, before
-    // the handlers are installed; interactive hosts let their frame loop drain
-    // instead.
+    // Phase 3: create the AsbRunner, wire jump/call/stop to Lua, then execute
+    // system/first.iet through that same runner. Queued e:tag/e:enqueueTag
+    // commands are drained at every command boundary (including queued-call
+    // barriers), matching the original interpreter; boot stops at the first
+    // wait so the host frame loop can pace the rest. `drain_boot_queue` and
+    // `scheduled_boot` are retained for source compatibility with the Mac host
+    // and its existing tests; the unified boot path already drains queued tags
+    // and leaves the remainder to the host frame loop.
     bool BootFramework(bool drain_boot_queue = false, bool scheduled_boot = false);
 
     // Open + Start + BootFramework, for hosts that boot in one shot.
@@ -115,6 +130,7 @@ private:
     std::unique_ptr<Compositor> compositor_;
     std::unique_ptr<LuaEngine> lua_;
     std::unique_ptr<AsbRunner> runner_;
+    std::unique_ptr<PortableLayout> portable_layout_;
     std::string os_id_ = "windows";
     std::string save_dir_;
     int stage_w_ = 1280;
