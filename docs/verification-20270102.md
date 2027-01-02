@@ -597,16 +597,15 @@ reset path (full media/scene cleanup is owned by host restart).
 |---|---|---|
 | WSL x86-64 headless | `ARTC_GRAPHICS_BACKEND=HEADLESS`, Release, tests+CLI | build OK; **43/43 ctest** |
 | WSL x86-64 SDL audio | `ARTC_GRAPHICS_BACKEND=HEADLESS -DARTC_AUDIO_BACKEND=SDL`, Release | build OK; **44/44 ctest** (dummy SDL) |
-| WSL x86-64 GLES | `ARTC_TEST_GLES=ON` (Mesa EGL/GLES 3.2), Release | focused `glyph_atlas_regressions`, `font_layout_regressions`, `font_style_regressions`, `compositor_regressions`, `alreadyread_regressions` pass; see limitation below |
+| WSL x86-64 GLES | `ARTC_TEST_GLES=ON` (Mesa EGL/GLES 3.2), Release | build OK; **45/45 ctest** with NULL audio (system EGL), **46/46** with SDL audio |
 | WSL ARM64 GLES/SDL | cross build, `artc` target | build OK; sha256 `1741e739303bca58480e9647eff492dc57f426262ffe4933261a9c466a7b285c` |
 
-The full GLES ctest run still has unrelated/pre-existing failures under
-Mesa/llvmpipe: `runtime_regressions` stops at the headless-mock
-`homing parks the glyph...` assertion (real GL layout differs from the
-headless mock; a clean `d4e3bae` build fails the same point), and
-`compositor_index_regressions` / three `emote_*_regressions` targets create
-textures without an EGL context in that configuration. The focused font and
-compositor suites above pass on the real GLES context.
+The earlier full-GLES limitation (five failing suites under Mesa/llvmpipe)
+is fixed: `1ec75b3` builds a test-only headless core for the backend-
+independent logic suites while the explicit GL suites keep the real GLES
+core, and Linux GLES builds now find system Mesa EGL/GLES2 by default. See
+"Full GLES test environment fix" below for the design, commands and
+per-configuration results.
 
 ### X55 synthetic OGG BGM acceptance (final binary)
 
@@ -671,6 +670,9 @@ Evidence is in
 archived in `v4-before-integration/`). No raw game audio or commercial data
 is retained. Earlier v4 limitations (missing real game BGM assets) remain
 unchanged; this synthetic root closes the backend/BGM-restore gap only.
+The real-game BGM question is resolved separately in "BGM resource audit"
+below: the assets exist in `root.pfs.001`; only the TEST deployment's
+single base-volume symlink hid them.
 
 ## X55 real playthrough: pack volumes and SDL2 PulseAudio close race
 
@@ -693,6 +695,36 @@ production launcher, formal entry or formal save was changed.
 - This is a deployment/layout requirement, not an engine change: every
   volume in the game's pack chain must be reachable at the sibling path the
   game expects.
+
+### BGM resource audit
+
+- The local ART-05 pack chain was read directly with the repository's PF8
+  layout and audited read-only; no game files were modified:
+
+  | Volume | Entries | `sound/ogg/` entries | BGM entries |
+  |---|---:|---:|---:|
+  | `root.pfs` | 267 | 8 | 0 |
+  | `root.pfs.000` | 669 | 0 | 0 |
+  | `root.pfs.001` | 3,211 | 3,211 | 13 |
+
+  The 13 BGM entries in `root.pfs.001` are `bgm01.ogg` … `bgm11.ogg`,
+  `bgm11.ogg.sli` and `bgm11_tr.ogg`. None are in the base volume.
+- In the full-volume ALSA run, all 5 `splay` requests (`bgm10`, `bgm02`,
+  `bgm05`, `bgm03`, `bgm01`) resolved to `game.pfs.001` and opened
+  successfully. The run logged 73 `audio: SDL play` tracks covering 64
+  distinct audio resources, with **0 WARN/ERROR**, 0 `cannot open Vorbis
+  stream` and 0 `SDL_OpenAudioDevice failed`.
+- The base-only control run logged 6 missing-audio warnings: `bgm02`,
+  `bgm10`, `se022`, `se046`, `se095` and `se096`. Every one exists in
+  `root.pfs.001`; the same run also missed 37 background images that exist
+  in `root.pfs.000`. That base-only run logged 115 `print` tags alongside
+  these 6 missing-audio warnings.
+- Conclusion: there is no engine BGM loading bug and the game does not lack
+  BGM assets. The missing BGM was caused solely by the TEST deployment
+  exposing only the base volume; exposing `.000`/`.001` restored all
+  requested BGM/SE/voice. Of the 13 indexed BGM entries, 5 were requested
+  in the verified session; the remaining 8 were not requested by the
+  tested prologue and were not decoded individually.
 
 ### Real play and the abort
 
@@ -754,6 +786,70 @@ Evidence is under
 `D:\desk\X55\aetherartemis-arm64-port-report\x55-tests\artemis-portable-20270102-v5-test\`
 (`REPORT.md`, `log-test-play-crash.log`,
 `log-test-play-fresh-pulse.log`, `log-test-play-alsa.log`,
-`log-test-play-baseonly.log`, `run-test.sh`, `run-test-pulse.sh`). The logs
-contain game text; they are local evidence only and are not shipped or
-committed.
+`log-test-play-baseonly.log`, `bgm-audit.txt`, `run-test.sh`,
+`run-test-pulse.sh`). The logs contain game text; they are local evidence
+only and are not shipped or committed.
+
+## Full GLES test environment fix
+
+`ARTC_TEST_GLES=ON` originally compiled every regression against the real
+GLES core. Five suites failed under Mesa/llvmpipe:
+
+- `runtime_regressions` assumed the headless host-mock renderer (40 units
+  per glyph, text layer at `(40, 600)`); real GL layout gives different
+  text metrics, so the `homing parks the glyph...` assertion failed.
+- `compositor_index_regressions`, `emote_timeline_regressions`,
+  `emote_control_player_regressions` and `emote_mirror_regressions`
+  created textures without an EGL context and failed before exercising
+  their assertions.
+
+The fix is test infrastructure only (commit `1ec75b3`); no product source
+or test assertion was changed.
+
+### Design
+
+- `CMakeLists.txt` builds a test-only `artemis_core_test_headless` target
+  (alias `artemis::test_headless`) for desktop GLES test configurations
+  (`ARTC_BUILD_TESTS` + GLES, not Android/OHOS). It uses the host-renderer/
+  audio-mock core sources and defines `ARTC_HEADLESS=1`, without linking
+  the platform GLES target.
+- `tests/CMakeLists.txt` routes backend-independent logic suites to that
+  headless test core and keeps the explicit GL/audio suites on the real
+  selected-backend `artemis_core`: `compositor_regressions`,
+  `font_style_regressions`, `emote_regressions`, plus the Apple/SDL audio
+  and Android debug-bridge suites. `session_pause_regressions` now also
+  builds in GLES test runs.
+- `cmake/ArtemisBackends.cmake` adds Linux system EGL/GLES2 discovery when
+  no `ARTC_GLES_TARGET` is supplied (Android/OHOS and explicit external
+  targets keep their existing paths). Mesa `libEGL`/`libGLESv2` and headers
+  replace the out-of-tree `/tmp/wsl_gles_target.cmake` test glue.
+
+This preserves both kinds of coverage: logic/state tests continue to run
+with their intended mock semantics, while real-GL tests still exercise
+actual texture/glyph/compositor code on an EGL context.
+
+### Results and reproduction
+
+All results are Release builds at commit `1ec75b3`:
+
+| Configuration | Build directory | Result |
+|---|---|---:|
+| Headless, NULL audio | `/home/2003singer/artemis-portable-build` | **43/43 ctest** |
+| Headless, SDL audio (dummy driver) | `/home/2003singer/artemis-portable-sdl-build` | **44/44 ctest** |
+| GLES, NULL audio, system Mesa EGL | `/home/2003singer/artemis-portable-gles-system-build` | **45/45 ctest** |
+| GLES, SDL audio, system Mesa EGL | `/home/2003singer/artemis-portable-gles-system-sdl-build` | **46/46 ctest** |
+
+Reproduce the GLES run without external CMake glue:
+
+```sh
+cmake -S . -B build-gles -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DARTC_BUILD_TESTS=ON -DARTC_TEST_GLES=ON -DARTC_AUDIO_BACKEND=NULL
+cmake --build build-gles -j
+EGL_PLATFORM=surfaceless LIBGL_ALWAYS_SOFTWARE=1 \
+  ctest --test-dir build-gles --output-on-failure
+```
+
+`EGL_PLATFORM=surfaceless` selects Mesa's headless EGL platform and
+`LIBGL_ALWAYS_SOFTWARE=1` forces llvmpipe; both are required on this
+display-less WSL host. The ARM64/X55 cross build still passes its external
+GLES target explicitly and is unaffected.

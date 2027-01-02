@@ -42,13 +42,12 @@ Evidence conventions used below:
 Recorded final-HEAD test matrix (`docs/verification-20270102.md`):
 WSL x86-64 headless **43/43 ctest**; WSL x86-64 with
 `-DARTC_AUDIO_BACKEND=SDL` **44/44 ctest** (SDL dummy driver); ARM64 GLES/SDL
-cross build OK (sha256 `1741e739…`). Focused GLES suites
-(`glyph_atlas_regressions`, `font_layout_regressions`,
-`font_style_regressions`, `compositor_regressions`, `alreadyread_regressions`)
-pass; the full GLES ctest run has pre-existing Mesa/llvmpipe failures
-(`runtime_regressions` homing assertion and several GL targets) that a clean
-`d4e3bae` build also shows. Do not promise a clean full GLES run for the
-render PRs.
+cross build OK (sha256 `1741e739…`). The full GLES run is now clean after
+`1ec75b3`: **45/45 ctest** with NULL audio (system Mesa EGL) and **46/46**
+with SDL audio; the explicit GL suites (`compositor_regressions`,
+`font_style_regressions`, `emote_regressions`) still link the real GLES core,
+while logic suites use a test-only headless core. Details are in
+`docs/verification-20270102.md` ("Full GLES test environment fix").
 
 Textual applicability results (this audit): individual diffs that apply
 cleanly to an `origin/main` seed were `66120f4`, `c7b75f5`, `38a0ada`,
@@ -616,8 +615,8 @@ end of this section; no old candidate was dropped.
 - **Tests:** pure translation tests plus a real-GLES synthetic execution
   fixture; 31/31 extracted legacy files translate (out-of-tree corpus; only
   synthetic fixtures committed). Recorded in the second-round WSL test run and
-  focused GLES run; note the pre-existing GLES `compositor_regressions`
-  border assertion under Mesa.
+  focused GLES run; the former GLES `compositor_regressions` border failure
+  under Mesa was resolved by the test infrastructure in `1ec75b3`.
 - **Generic / X55:** generic; text extraction/corpus was local research.
 - **Risks:** normalizer scope/source-shape assumptions; diagnostics may be
   noisy; GLES execution is only partially covered in the recorded matrix.
@@ -653,8 +652,8 @@ end of this section; no old candidate was dropped.
   edit modes leave pixels unchanged.
 - **Tests:** headless pixel-op assertions and ARCV replay in
   `layer_image_ops_regressions` / `compositor_regressions`; real-GLES
-  compositor fixtures recorded in the second-round report (with the
-  pre-existing Mesa caveat). Included in final-head 43/43 headless.
+  compositor fixtures recorded in the second-round report and the full GLES
+  run. Included in final-head 43/43 headless.
 - **Generic / X55:** generic; synthetic images.
 - **Risks:** pixel-operation exactness and mask semantics vs the original
   engine; ARCV step capture/validation; GL fixture coverage under Mesa.
@@ -683,8 +682,9 @@ end of this section; no old candidate was dropped.
 - **Risks:** shader path affects every glyph draw; colour math review and real
   GLES verification are essential. Headless tests only cover atlas storage,
   not shader output. `AGENT.md` glyph-cache rules updated in this commit must
-  travel with it. Full GLES ctest has pre-existing failures; cite focused
-  suites.
+  travel with it. With `1ec75b3` the full GLES suite is clean (45/45 NULL
+  audio, 46/46 SDL); a render PR that does not include that test
+  infrastructure should cite its focused GLES suites and its own CI result.
 
 #### 26. feat(render): per-face font cache and `-medium`/`_medium` fallback — `dc3a213` (face block) *(new)*
 - **Dependencies:** 25 (atlas key/coverage changes); can be reviewed as part
@@ -1007,12 +1007,13 @@ Explicitly exclude from every upstream PR:
 6. **Docs:** `docs/portable-runtime.md` and `docs/mac-portable-integration.md`
    contain X55 harness options and unverified macOS steps; upstream only after
    cleanup. No standalone docs PR is recommended.
-7. **Numerical claims:** the recorded 43/43 headless and 44/44 SDL runs belong
-   to `docs/verification-20270102.md` at this branch's head; this audit did
-   not rebuild. GLES full-suite failures are pre-existing per that report
-   (clean `d4e3bae` fails the same `homing` assertion); PRs should cite
-   focused suites and their own CI results. The `e:random` fix's test establishes
-   range only, not distribution or sequence.
+7. **Numerical claims:** the recorded 43/43 headless, 44/44 SDL and GLES
+   45/45 (NULL audio) / 46/46 (SDL) runs belong to
+   `docs/verification-20270102.md` at this branch's head; this audit did not
+   rebuild. The former GLES full-suite failures were test-environment
+   mismatches and are fixed by `1ec75b3`; PRs without that infrastructure
+   should still cite focused suites and their own CI results. The `e:random`
+   fix's test establishes range only, not distribution or sequence.
 8. **alreadyread PR boundary:** candidates 5 and 6 share
    `tests/alreadyread_regressions.cpp`, which is introduced by the persistence
    commit `8bb0e07`. Either submit 5+6 as one PR with two commits or split the
@@ -1024,8 +1025,9 @@ Explicitly exclude from every upstream PR:
 
 ## 8. Post-audit follow-ups (after `5e48598`)
 
-Two small follow-up commits were made after this audit; they should travel
-with the indicated candidates rather than become separate upstream PRs:
+Follow-up commits were made after this audit. The first three are small and
+should travel with the indicated candidates rather than become separate
+upstream PRs:
 
 - **`f8ecfec` fix(vfs): report real disk spelling on case-insensitive
   filesystems** — fold into candidate 19 (HostVfs read core) and mention in
@@ -1051,6 +1053,26 @@ with the indicated candidates rather than become separate upstream PRs:
   frameworks as `artemis-mac`. This only fixes the combined CGL+APPLE build;
   the macOS link/run still needs the operator. The Mac validation matrix and
   platform limits are recorded in `docs/mac-portable-integration.md`.
+- **`1ec75b3` fix(tests): run full GLES suite with headless logic core** —
+  a self-contained test-infrastructure commit, independent of the feature
+  candidates. On desktop GLES test builds it adds a test-only
+  `artemis_core_test_headless` (host renderer/audio mock, `ARTC_HEADLESS=1`)
+  and routes backend-independent logic suites to it; `compositor_regressions`,
+  `font_style_regressions`, `emote_regressions` and the Apple/SDL audio suites
+  stay on the real selected-backend core. It also makes Linux GLES builds
+  find system Mesa EGL/GLES2 by default, and enables `session_pause_regressions`
+  in GLES test runs. This fixes the five former GLES failures
+  (`runtime_regressions` mock text homing; missing EGL contexts in
+  `compositor_index_regressions` and three `emote_*` suites). Verified at
+  `1ec75b3`: headless 43/43, headless+SDL 44/44, GLES+NULL 45/45,
+  GLES+SDL 46/46. Submit as its own PR or prepend to render PRs that depend
+  on a clean GLES matrix; do not fold into feature commits.
 
 The Mac validation package and the X55 TEST deployment are based on
-`5e48598` plus these fixes; no other code changes are implied by this audit.
+`5e48598` plus these follow-ups; no other code changes are implied by this
+audit. The X55 real-play BGM audit (2027-01-02) found only a TEST deployment
+issue — the base-volume-only layout hid assets in `root.pfs.001` — and does
+not change the feature candidates. The 13 BGM entries are present in
+`root.pfs.001`; all 5 BGM requests in the full-volume run resolved there with
+0 audio warnings, while the base-only control reported 6 missing audio files,
+all in `.001`.
