@@ -1068,10 +1068,12 @@ upstream PRs:
   GLES+SDL 46/46. Submit as its own PR or prepend to render PRs that depend
   on a clean GLES matrix; do not fold into feature commits.
 
-The Mac validation package and the X55 TEST deployment are based on
-`5e48598` plus these follow-ups; no other code changes are implied by this
-audit. The X55 real-play BGM audit (2027-01-02) found only a TEST deployment
-issue — the base-volume-only layout hid assets in `root.pfs.001` — and does
+The X55 TEST binary is built from `5e48598` (plus the ALSA driver workaround in
+its TEST root), while the Mac validation package is generated from the final
+branch HEAD including these follow-ups; no other product code changes are
+implied by this audit. The X55 real-play BGM audit (2027-01-02) found only a
+TEST deployment issue — the base-volume-only layout hid assets in
+`root.pfs.001` — and does
 not change the feature candidates. The 13 BGM entries are present in
 `root.pfs.001`; all 5 BGM requests in the full-volume run resolved there with
 0 audio warnings, while the base-only control reported 6 missing audio files,

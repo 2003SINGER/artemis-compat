@@ -143,6 +143,31 @@ They are written from Linux/cross-compile review, not from a macOS run.
   either run it in a separate headless build or use the fixed combined CGL
   build.
 
+### Final test infrastructure and X55 BGM audit (`1ec75b3`, `65544af`)
+
+These follow-ups are Linux/X55 test and documentation work. **macOS impact:
+none** — the macOS runtime/build rules, CGL/ANGLE/Apple-audio notes above, and
+the default Mac headless target count (43) are unchanged. Real macOS
+validation still remains pending for the operator.
+
+- **`1ec75b3` (test-only):** desktop GLES test builds now use a test-only
+  `artemis_core_test_headless` (host renderer/audio mock, `ARTC_HEADLESS=1`)
+  for backend-independent logic suites, while `compositor_regressions`,
+  `font_style_regressions`, `emote_regressions` and the Apple/SDL audio suites
+  keep the real selected-backend core. Linux GLES builds discover system Mesa
+  EGL/GLES2 by default when `ARTC_GLES_TARGET` is unset, and
+  `session_pause_regressions` is built in GLES runs. This fixes the five former
+  GLES failures (mock text homing in `runtime_regressions`; missing EGL
+  contexts in `compositor_index_regressions` and the three `emote_*` suites).
+  Verified on Linux/X55: headless 43/43 (NULL audio), headless + SDL 44/44,
+  GLES + NULL 45/45, GLES + SDL 46/46. These are not macOS CGL/GLES runs.
+- **`65544af` (docs):** records the X55 ART-05 BGM audit and the full GLES test
+  environment. The audit found all 13 BGM entries in `root.pfs.001`; all 5
+  requested BGM tracks resolved there with 0 audio warnings, while a base-only
+  layout hid 6 audio files. This is an X55 TEST deployment/layout finding, not
+  a product-code change; it does not alter the Mac candidates or the pending
+  macOS validation status.
+
 ## Open coordination points
 
 - The Mac host's current direct-pack open call must be switched to
