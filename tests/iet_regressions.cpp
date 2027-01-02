@@ -161,6 +161,9 @@ int main() {
             {"linear.iet", kLinearScript},
             {"comments.iet", kCommentScript},
             {"positional.iet", kPositionalScript},
+            {"indirect.iet",
+             "[var name=\"t.lua\" data=\"iet_indirect_fn\"]\n"
+             "[calllua function=\"$t.lua\"]\n[ietIndirectAfter]\n[stop]\n"},
         });
         std::ofstream out(pack_path, std::ios::binary | std::ios::trunc);
         out.write(reinterpret_cast<const char *>(bytes.data()), (std::streamsize)bytes.size());
@@ -343,6 +346,22 @@ int main() {
                   std::vector<std::string>{"ietParamsVerified", "ietPositional"},
               linear ? "linear path preserves positional parameters" :
                        "asb path preserves positional parameters");
+    }
+
+    // ---- 7) IetRunner resolves indirect calllua function names ------------
+    {
+        Trace trace;
+        artc::SetLogSink([&trace](int, const std::string &m) { trace.lines.push_back(m); });
+        artc::LuaEngine lua;
+        Check(lua.Init(&packs, ini, "android", 1280, 720), "lua init (iet indirect)");
+        Check(lua.DoString("function iet_indirect_fn() e:tag{'ietIndirectLua'} end",
+                           "iet indirect function"), "define IET indirect callback");
+        artc::IetRunner iet(&packs, &lua);
+        Check(iet.Run("indirect.iet"), "run IET indirect fixture");
+        artc::SetLogSink(nullptr);
+        Check(OnlyIetSteps(trace.steps()) ==
+                  std::vector<std::string>{"ietIndirectLua", "ietIndirectAfter"},
+              "IetRunner resolves $variables in calllua function names");
     }
 
     fs::remove_all(dir);

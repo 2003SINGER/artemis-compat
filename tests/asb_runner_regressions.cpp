@@ -208,6 +208,17 @@ int main() {
              "*finish\n[calllua function=\"cleanup_debug_replay\"]\n[return]\n"},
             {"debug_long.iet", debug_long_script},
             {"debug_loop.iet", "*start\n[jump label=\"start\"]\n"},
+            // indirect script targets: calllua function and call file/label
+            // come from variables resolved at dispatch time.
+            {"indirect.iet",
+             "*start\n[var name=\"t.lua\" data=\"indirect_main_fn\"]\n"
+             "[var name=\"t.file\" data=\"indirect_sub.iet\"]\n"
+             "[var name=\"t.lab\" data=\"go\"]\n"
+             "[calllua function=\"$t.lua\"]\n"
+             "[call file=\"$t.file\" label=\"$t.lab\"]\n"
+             "[stepAfter]\n[return]\n"},
+            {"indirect_sub.iet",
+             "*go\n[calllua function=\"indirect_sub_fn\"]\n[return]\n"},
         });
         std::ofstream out(pack_path, std::ios::binary | std::ios::trunc);
         out.write(reinterpret_cast<const char *>(bytes.data()), (std::streamsize)bytes.size());
@@ -821,6 +832,26 @@ int main() {
                   runner.CurrentFile() == file && runner.CurrentIndex() == pc &&
                   runner.Size() == size,
               "failed synchronous call preserves the caller cursor, stack and wait");
+    }
+
+    // ---- 16) indirect calllua/jump targets resolve variables ---------------
+    {
+        Trace trace;
+        artc::SetLogSink([&trace](int, const std::string &m) { trace.lines.push_back(m); });
+        artc::LuaEngine lua;
+        Check(lua.Init(&packs, ini, "android", 1280, 720), "lua init (indirect targets)");
+        Check(lua.DoString(R"(
+            function indirect_main_fn() e:tag{'stepIndirectLua'} end
+            function indirect_sub_fn() e:tag{'stepIndirectSub'} end
+        )", "indirect target functions"), "define indirect target callbacks");
+        artc::AsbRunner runner;
+        runner.SetPackSource(&packs);
+        Check(runner.Jump("indirect.iet", "start"), "load indirect target caller");
+        Run(runner, lua);
+        artc::SetLogSink(nullptr);
+        const auto steps = OnlyStepsWithPrefix(trace.steps(), "step");
+        const std::vector<std::string> want{"stepIndirectLua", "stepIndirectSub", "stepAfter"};
+        Check(steps == want, "calllua function and call file/label resolve $variables before dispatch");
     }
 
     fs::remove_all(dir);

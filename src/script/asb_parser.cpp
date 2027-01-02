@@ -800,11 +800,15 @@ bool AsbRunner::ExecuteOneLine(LuaEngine& lua) {
         params.reserve(line.attrs.size());
         for (const auto &kv : line.attrs)
             params.emplace_back(kv.first, lua.ResolveValue(kv.second));
-        lua.CallEvent(attr("function"), params, false);
+        // The function name itself may be indirect (`function="$t.lua"`):
+        // framework dialogs set t.lua and jump to a shared return_ui stub.
+        lua.CallEvent(lua.ResolveValue(attr("function")), params, false);
     }
     else if (line.command == "jump" || line.command == "call") {
-        const std::string file = attr("file").empty() ? current_file_ : attr("file");
-        const bool ok = line.command == "call" ? Call(file, attr("label")) : Jump(file, attr("label"));
+        const std::string file = attr("file").empty()
+            ? current_file_ : lua.ResolveValue(attr("file"));
+        const std::string label = lua.ResolveValue(attr("label"));
+        const bool ok = line.command == "call" ? Call(file, label) : Jump(file, label);
         if (!ok) Halt();
         return ok;
     } else if (line.command == "stop" && line.attrs.empty()) {
