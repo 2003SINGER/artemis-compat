@@ -20,6 +20,8 @@ bool AudioChannels::Play(const std::string& channel, const std::string& file,
     Stop(channel, crossfade ? time : 0, now);
     Voice v;
     v.channel = channel;
+    v.file = file;
+    v.loop = loop;
     v.gain = {now, double(time), float(time > 0 ? 0 : gain), float(gain)};
     voices_[key] = v;
     current_[channel] = key;
@@ -68,6 +70,21 @@ void AudioChannels::Pan(const std::string& channel, int pan, int time, double no
 bool AudioChannels::IsPlaying(const std::string& channel) const {
     const auto it = current_.find(channel);
     return it != current_.end() && output_.IsPlaying(it->second);
+}
+
+bool AudioChannels::SnapshotChannel(const std::string& channel,
+                                    ChannelSnapshot& out) const {
+    const auto current = current_.find(channel);
+    if (current == current_.end()) return false;
+    const auto voice = voices_.find(current->second);
+    if (voice == voices_.end() || voice->second.stopping) return false;
+    if (!output_.IsPlaying(current->second)) return false;
+    out.channel = channel;
+    out.file = voice->second.file;
+    out.loop = voice->second.loop;
+    out.gain = std::clamp(static_cast<int>(std::lround(voice->second.gain.to)), 0, 1000);
+    out.pan = std::clamp(static_cast<int>(std::lround(voice->second.pan.to)), -1000, 1000);
+    return !out.file.empty();
 }
 
 void AudioChannels::Update(double now) {

@@ -2503,6 +2503,16 @@ bool LuaEngine::SaveSnapshot(const std::string& file) {
     checkpoint.backlog.write_backlog=write_backlog_;
     checkpoint.backlog.backlog_allowed=backlog_allowed_;
     checkpoint.backlog.backlog_include_font=backlog_include_font_;
+    if(sounds_) {
+        AudioChannels::ChannelSnapshot bgm;
+        if(sounds_->SnapshotChannel("bgm",bgm)) {
+            checkpoint.audio.has_bgm=true;
+            checkpoint.audio.bgm.file=bgm.file;
+            checkpoint.audio.bgm.loop=bgm.loop;
+            checkpoint.audio.bgm.gain=bgm.gain;
+            checkpoint.audio.bgm.pan=bgm.pan;
+        }
+    }
     std::vector<uint8_t> bytes;
     if(!EncodeCheckpointV2(checkpoint,bytes,error) || !WriteSaveFile(path,bytes)) {
         Log(kLogError,"save: checkpoint write failed "+file+": "+error);return false;
@@ -2583,6 +2593,17 @@ bool LuaEngine::LoadSnapshot(const std::string& file) {
             StoreLyevent(command.attrs.at("id"),{command.attrs.begin(),command.attrs.end()});
         }
         advance(LoadPhase::RebuildDerived);
+        // Restore BGM before onLoad so the framework sees an existing channel
+        // and remains authoritative for later stop/fade/replacement. SE and
+        // voice are script-owned and deliberately not persisted.
+        if(checkpoint.audio.has_bgm && sounds_) {
+            const auto& bgm=checkpoint.audio.bgm;
+            if(!sounds_->Play("bgm",bgm.file,bgm.loop,bgm.gain,0,NowMs(),false)) {
+                Log(kLogWarn,"load: BGM restore failed: "+bgm.file);
+            } else if(bgm.pan!=0) {
+                sounds_->Pan("bgm",bgm.pan,0,NowMs());
+            }
+        }
         if(have_handler && !CallEvent(handler->second,{{"file",file}},false)) return false;
         Log(kLogInfo,"load: v2 checkpoint restored"+std::string(have_handler?" via onLoad":"")+": "+file+
             " layers="+std::to_string(checkpoint.scene.size()));

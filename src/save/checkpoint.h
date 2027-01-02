@@ -64,12 +64,36 @@ inline bool operator==(const CheckpointBacklog& a, const CheckpointBacklog& b) {
            a.backlog_include_font == b.backlog_include_font;
 }
 
+// Logical BGM continuity across a load. SE/voice/finish handlers and playback
+// position remain script/backend owned (see docs/audio-state-analysis.md).
+struct CheckpointBgm {
+    std::string file;
+    bool loop = true;
+    int gain = 1000;
+    int pan = 0;
+};
+
+inline bool operator==(const CheckpointBgm& a, const CheckpointBgm& b) {
+    return a.file == b.file && a.loop == b.loop && a.gain == b.gain &&
+           a.pan == b.pan;
+}
+
+struct CheckpointAudio {
+    bool has_bgm = false;
+    CheckpointBgm bgm;
+};
+
+inline bool operator==(const CheckpointAudio& a, const CheckpointAudio& b) {
+    return a.has_bgm == b.has_bgm && (!a.has_bgm || a.bgm == b.bgm);
+}
+
 struct CheckpointV2 {
     VariableBank variables;
     CheckpointFlow flow;
     CheckpointScopes scopes;
     std::vector<SavedCommand> scene;
     CheckpointBacklog backlog;
+    CheckpointAudio audio;
 };
 
 inline bool operator==(const CheckpointWait& a, const CheckpointWait& b) {

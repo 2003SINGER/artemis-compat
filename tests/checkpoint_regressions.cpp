@@ -34,6 +34,8 @@ int main() {
     input.backlog.write_backlog = true;
     input.backlog.backlog_allowed = true;
     input.backlog.backlog_include_font = false;
+    input.audio.has_bgm = true;
+    input.audio.bgm = {"bgm/title.ogg", true, 700, -400};
 
     artc::CheckpointV2 output;
     std::vector<uint8_t> bytes;
@@ -46,6 +48,7 @@ int main() {
     Check(output.scene.size() == 2 && output.scene[1].attrs.at("data") == "restored",
           "scene command round trip");
     Check(output.backlog == input.backlog, "backlog history and settings round trip");
+    Check(output.audio == input.audio, "logical BGM record round trip");
 
     auto rejected = [&](const std::vector<uint8_t>& candidate, const char *name) {
         artc::CheckpointV2 decoded;
@@ -60,7 +63,7 @@ int main() {
     bad_version[4] = 1;
     rejected(bad_version, "version");
     auto future_version = bytes;
-    future_version[4] = 4;
+    future_version[4] = 5;
     rejected(future_version, "future version");
     auto bad_crc = bytes;
     bad_crc.back() ^= 1;
@@ -95,8 +98,32 @@ int main() {
           legacy_output.scene[1].attrs.at("data") == "restored" &&
           legacy_output.backlog.pages.empty() && !legacy_output.backlog.write_backlog &&
           legacy_output.backlog.backlog_allowed &&
-          legacy_output.backlog.backlog_include_font,
-          "version-2 checkpoint restores data and defaults an empty backlog");
+          legacy_output.backlog.backlog_include_font &&
+          !legacy_output.audio.has_bgm,
+          "version-2 checkpoint restores data and defaults empty backlog/audio");
+
+    // Version 3 has backlog but no audio section; it still decodes and gets
+    // an empty audio record.
+    std::vector<uint8_t> legacy_v3 = {'A', 'R', 'C', 'V', 3, 0, 0, 0};
+    size_t v3_pos = 8;
+    for (int section = 0; section < 5; ++section) {
+        uint32_t len = static_cast<uint32_t>(bytes[v3_pos]) |
+                       (static_cast<uint32_t>(bytes[v3_pos + 1]) << 8) |
+                       (static_cast<uint32_t>(bytes[v3_pos + 2]) << 16) |
+                       (static_cast<uint32_t>(bytes[v3_pos + 3]) << 24);
+        legacy_v3.insert(legacy_v3.end(), bytes.begin() + v3_pos,
+                         bytes.begin() + v3_pos + 4 + len);
+        v3_pos += 4 + len;
+    }
+    const uint32_t v3_crc = crc32(0, legacy_v3.data(), legacy_v3.size());
+    for (int i = 0; i < 4; ++i)
+        legacy_v3.push_back(static_cast<uint8_t>((v3_crc >> (i * 8)) & 0xFF));
+    artc::CheckpointV2 v3_output;
+    std::string v3_error;
+    Check(artc::DecodeCheckpointV2(legacy_v3, v3_output, v3_error),
+          "version-3 checkpoint decodes: " + v3_error);
+    Check(v3_output.backlog == input.backlog && !v3_output.audio.has_bgm,
+          "version-3 checkpoint keeps backlog and defaults empty audio");
 
     artc::CheckpointV2 invalid = input;
     invalid.flow.pc = std::numeric_limits<size_t>::max();
@@ -113,6 +140,15 @@ int main() {
     invalid = input;
     invalid.backlog.pages[0].tags[0] = std::string(16 * 1024 * 1024 + 1, 'x');
     Check(!artc::EncodeCheckpointV2(invalid, bytes, error), "oversized backlog tag");
+    invalid = input;
+    invalid.audio.bgm.file.clear();
+    Check(!artc::EncodeCheckpointV2(invalid, bytes, error), "BGM record needs a file");
+    invalid = input;
+    invalid.audio.bgm.gain = 1001;
+    Check(!artc::EncodeCheckpointV2(invalid, bytes, error), "invalid BGM gain");
+    invalid = input;
+    invalid.audio.bgm.pan = -1001;
+    Check(!artc::EncodeCheckpointV2(invalid, bytes, error), "invalid BGM pan");
 
     if (g_failures == 0) std::cout << "checkpoint_regressions: ok\n";
     return g_failures == 0 ? 0 : 1;

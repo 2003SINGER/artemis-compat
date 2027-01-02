@@ -31,11 +31,11 @@ static void Check(bool ok, const char* why) {
 
 class Output : public artc::Audio {
 public:
-    struct Voice { std::string file; int gain, pan = 0; bool playing = true; };
+    struct Voice { std::string file; int gain, pan = 0; bool playing = true; bool loop = false; };
     std::map<std::string, Voice> voices;
-    bool Play(const std::string& k, const std::string& f, bool, int g) override {
+    bool Play(const std::string& k, const std::string& f, bool loop, int g) override {
         if (f == "missing") return false;
-        voices[k] = {f, g}; return true;
+        voices[k] = {f, g}; voices[k].loop = loop; return true;
     }
     void Stop(const std::string& k) override { voices.erase(k); }
     bool IsPlaying(const std::string& k) const override {
@@ -2440,6 +2440,41 @@ int main(int argc, char** argv) {
             assert(e:var('t.bs2') == '2')
         )","verify restored backlog and settings"),
               "checkpoint restores completed backlog pages and writebacklog/backlog configuration");
+        std::filesystem::remove_all(slot_dir);
+    }
+    // Logical BGM continuity: the current bgm target file/loop/gain/pan is
+    // saved and restored before onLoad; the framework can still stop or
+    // replace it, and SE/voice remain script-owned.
+    {
+        const auto slot_dir = std::filesystem::temp_directory_path() /
+            ("artemis-checkpoint-bgm-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        std::filesystem::create_directories(slot_dir);
+        Output bgm_output;
+        artc::AudioChannels bgm_sounds(bgm_output);
+        artc::LuaEngine bgm_engine;
+        bgm_engine.SetSaveDir(slot_dir.string());
+        Check(bgm_engine.Init(&packs, ini, "android", 1280, 720, nullptr,
+                              &bgm_output, &bgm_sounds), "init BGM checkpoint engine");
+        Check(bgm_engine.DoString(R"(
+            e:tag{'splay', file='bgm.ogg', gain='700', loop='1'}
+            e:tag{'span', pan='-400', time='0'}
+        )", "play BGM before save"), "play a looping BGM with target gain and pan");
+        Check(bgm_sounds.IsPlaying("bgm"), "BGM is playing before save");
+        Check(bgm_engine.SaveSnapshot("bgm.dat"), "save checkpoint with BGM");
+        bgm_output.voices.clear(); // model the backend stop performed by load
+        Check(bgm_engine.LoadSnapshot("bgm.dat"), "load checkpoint with BGM");
+        Check(bgm_sounds.IsPlaying("bgm"), "BGM is restored before onLoad");
+        auto &restored_bgm = bgm_output.File("bgm.ogg");
+        Check(restored_bgm.gain == 700 && restored_bgm.pan == -400 && restored_bgm.loop,
+              "BGM file/loop/gain/pan restore from target state");
+        Check(bgm_engine.DoString(R"(
+            function bgm_stop_on_load(e, p) e:tag{'sstop', time='0'} end
+            e:setEventHandler{onLoad='bgm_stop_on_load'}
+        )", "stop BGM in onLoad"), "register an onLoad that stops BGM");
+        bgm_output.voices.clear(); // model the backend stop performed by load
+        Check(bgm_engine.LoadSnapshot("bgm.dat"), "load checkpoint with onLoad stop");
+        Check(!bgm_sounds.IsPlaying("bgm"),
+              "framework onLoad can stop the restored BGM");
         std::filesystem::remove_all(slot_dir);
     }
     // BOWG read-node import through LoadSystemData: native 0-based node

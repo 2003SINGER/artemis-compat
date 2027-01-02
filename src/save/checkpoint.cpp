@@ -150,6 +150,23 @@ bool PutBacklog(std::vector<uint8_t>& out, const CheckpointBacklog& backlog,
     return true;
 }
 
+bool PutAudio(std::vector<uint8_t>& out, const CheckpointAudio& audio,
+              std::string& error) {
+    PutBool(out, audio.has_bgm);
+    if (!audio.has_bgm) return true;
+    const CheckpointBgm& bgm = audio.bgm;
+    if (bgm.file.empty()) return Fail(error, "checkpoint BGM has no file");
+    if (bgm.gain < 0 || bgm.gain > 1000)
+        return Fail(error, "invalid checkpoint BGM gain");
+    if (bgm.pan < -1000 || bgm.pan > 1000)
+        return Fail(error, "invalid checkpoint BGM pan");
+    if (!PutString(out, bgm.file, error)) return false;
+    PutBool(out, bgm.loop);
+    Put32(out, static_cast<uint32_t>(bgm.gain));
+    Put32(out, static_cast<uint32_t>(bgm.pan + 1000));
+    return true;
+}
+
 struct Reader {
     const std::vector<uint8_t>& data;
     size_t pos = 0;
@@ -328,27 +345,43 @@ bool GetBacklog(Reader& in, CheckpointBacklog& backlog) {
     return in.Done();
 }
 
+bool GetAudio(Reader& in, CheckpointAudio& audio) {
+    if (!in.Bool(audio.has_bgm)) return false;
+    if (!audio.has_bgm) return in.Done();
+    CheckpointBgm& bgm = audio.bgm;
+    if (!in.String(bgm.file) || !in.Bool(bgm.loop)) return false;
+    uint32_t gain = 0, pan = 0;
+    if (!in.U32(gain) || !in.U32(pan)) return false;
+    if (bgm.file.empty() || gain > 1000 || pan > 2000)
+        return Fail(in.error, "invalid checkpoint audio record");
+    bgm.gain = static_cast<int>(gain);
+    bgm.pan = static_cast<int>(pan) - 1000;
+    return in.Done();
+}
+
 } // namespace
 
 bool EncodeCheckpointV2(const CheckpointV2& input, std::vector<uint8_t>& output,
                         std::string& error) {
     error.clear();
     output.clear();
-    std::vector<uint8_t> variables, flow, scopes, scene, backlog;
+    std::vector<uint8_t> variables, flow, scopes, scene, backlog, audio;
     if (!PutVariables(variables, input.variables, error) ||
         !PutFlow(flow, input.flow, error) ||
         !PutScopes(scopes, input.scopes, error) ||
         !PutScene(scene, input.scene, error) ||
-        !PutBacklog(backlog, input.backlog, error)) return false;
+        !PutBacklog(backlog, input.backlog, error) ||
+        !PutAudio(audio, input.audio, error)) return false;
     output = {'A', 'R', 'C', 'V'};
-    // Version 3 adds the backlog/history section. Decode still accepts the
-    // earlier four-section version 2 written by previous builds.
-    Put32(output, 3);
+    // Version 3 added backlog/history; version 4 adds the optional BGM record.
+    // Decode still accepts the earlier version 2 and version 3 files.
+    Put32(output, 4);
     PutSection(output, variables);
     PutSection(output, flow);
     PutSection(output, scopes);
     PutSection(output, scene);
     PutSection(output, backlog);
+    PutSection(output, audio);
     if (output.size() + 4 > kMaxBytes) return Fail(error, "checkpoint is too large");
     Put32(output, crc32(0, output.data(), output.size()));
     return true;
@@ -361,7 +394,7 @@ bool DecodeCheckpointV2(const std::vector<uint8_t>& bytes, CheckpointV2& output,
     if (std::memcmp(bytes.data(), "ARCV", 4) != 0) return Fail(error, "invalid checkpoint magic");
     Reader in{bytes, 4, bytes.size(), error};
     uint32_t version = 0;
-    if (!in.U32(version) || (version != 2 && version != 3))
+    if (!in.U32(version) || (version < 2 || version > 4))
         return Fail(error, "unsupported checkpoint version");
     const uint32_t expected = crc32(0, bytes.data(), bytes.size() - 4);
     uint32_t actual = 0;
@@ -372,12 +405,14 @@ bool DecodeCheckpointV2(const std::vector<uint8_t>& bytes, CheckpointV2& output,
     CheckpointV2 next;
     Reader variables{bytes, 0, 0, error}, flow{bytes, 0, 0, error};
     Reader scopes{bytes, 0, 0, error}, scene{bytes, 0, 0, error},
-        backlog{bytes, 0, 0, error};
+        backlog{bytes, 0, 0, error}, audio{bytes, 0, 0, error};
     if (!in.Section(variables) || !in.Section(flow) || !in.Section(scopes) || !in.Section(scene)) return false;
-    if (version == 3 && !in.Section(backlog)) return false;
+    if (version >= 3 && !in.Section(backlog)) return false;
+    if (version >= 4 && !in.Section(audio)) return false;
     if (!GetVariables(variables, next.variables) || !GetFlow(flow, next.flow) ||
         !GetScopes(scopes, next.scopes) || !GetScene(scene, next.scene)) return false;
-    if (version == 3 && !GetBacklog(backlog, next.backlog)) return false;
+    if (version >= 3 && !GetBacklog(backlog, next.backlog)) return false;
+    if (version >= 4 && !GetAudio(audio, next.audio)) return false;
     if (!in.Done()) return Fail(error, "trailing checkpoint data");
     output = std::move(next);
     return true;
