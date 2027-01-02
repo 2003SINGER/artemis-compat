@@ -30,8 +30,8 @@ python3 tools/macos/portable.py "$ROOT" "$BUILD/artemis-mac" --id mygame --pack 
 
 可用 `--icon 图标.png` 指定本地图片。[构建器](tools/macos/portable.py) 会拒绝覆盖已有应用。启动器按自身位置找 `Game/<包名>` 和 `Save/`，自动创建存档目录。移动时保留原包旁的编号补丁和视频。应用采用本地签名，动态链接构建机的 FFmpeg，换 Mac 需核对 `otool -L` 显示的依赖。外层 `Patches/` 仍属设计方案。
 
-- 《野良与皇女与流浪猫之心 2》HARUKAZE 版使用 `root.pfs`。已验证片头、标题、Start、点击推进和中文对白。移动到带空格的中文路径后，重启成功读取 `Save/system.dat`。剧情存档跨端互读未验收。
-- Kissrim 使用原生 `artemis-mac` 和原目录的 `Kissrim.pfs`、`.000`、`.040`。Windows 模式优先使用 `system.ini` 中的 Windows 画布，实测 1920×1080。窗口可缩放，点击和渲染共用逻辑坐标。Mac 正式构建加 `-DARTC_AUDIO_BACKEND=APPLE` 启用 AudioUnit。默认桌面测试构建只有静音音频接口。
+- 《野良与皇女与流浪猫之心 2》HARUKAZE 版使用 `root.pfs`。片头、标题、Start、点击推进和中文对白可运行；正文背景/CG 至今不显示，已确认是提供的原包缺少全部 `image/` 资源，不能靠换运行时或改路径修复（见下文）。标题样式与 KR 版不同：两者是不同发行版，未取得 Windows 原版截图前不把 KR 当标准答案。移动到带空格的中文路径后，重启成功读取 `Save/system.dat`。剧情存档跨端互读未验收。
+- Kissrim 使用原生 `artemis-mac` 和原目录的 `Kissrim.pfs`、`.000`、`.040`。Windows 模式优先使用 `system.ini` 中的 Windows 画布，实测 1920×1080。窗口可缩放，点击和渲染共用逻辑坐标。Mac 正式构建加 `-DARTC_AUDIO_BACKEND=APPLE` 启用 AudioUnit。默认桌面测试构建只有静音音频接口。标题/正文、点击和标题按钮悬停已用隐藏窗口实测；本轮修复了悬停闪烁（见下文）。
 - `--loose-first` 是可选的本地资源优先模式。仅用于可信游戏目录，同名脚本也能覆盖包内版本。没有同名文件时依次读编号补丁和基础包。未开启时保留旧顺序。只读游戏目录，存档单独写到 `Save/`。Windows 版生成的系统档在本次测试中未被兼容引擎识别，跨端测试请使用副本。
 - 这份样本的原生签名 App 已通过离屏实测，覆盖简中选择、重启读取语言设置、标题、Start、姓名输入、确认和首段中文正文。未验收手动存读档、全路线与实际听感。初始化时仍记录缺少 `authentication` 函数的 Lua 异常，脚本回调中断后引擎继续执行。未实现或验证 Steamworks 服务，不能据此判断授权状态或推断其他发行版本的兼容性。
 
@@ -47,6 +47,43 @@ mkdir -p "$RUN"
 ```
 
 按实际包名替换 `root.pfs`。可用 `--tap x,y@frame` 在引擎内点击，`--test-input 文本` 依次提供测试输入框答案。未提供答案或遇到交互确认框时，测试报错退出。帧数和截图完成只证明测试跑完，仍需核对画面和日志。
+
+### 2027-01 macOS 回归：HARUKAZE 背景/CG 与 Kissrim 悬停
+
+证据文件保存在 `games/Data/artemis/`（`hover-before/`、`hover-after/`、`hover-click/`、`hover-exercise/`、`path-*`、`shipped-*`、`apptest-*`），不提交 Git。正式 App 的默认启动不启用诊断。
+
+#### HARUKAZE：背景和 CG 缺失是原包缺资源，不是运行时旧或路径问题
+
+- 正式 App 的原运行时为 02:21 构建（2,020,416 B，落后于当前源码）；已替换为当前源码的 APPLE 音频构建（签名后 2,082,944 B），但换运行时不能补出资源。原运行时备份在 `games/TEMP/artemis/retired-app/`。
+- 提供的 `Game/` 与原始 `games/Data/原包/野良与皇女与流浪猫之心2-HARUKAZE.zip` 都只有 10 个文件（EXE、4 个 movie、`root.pfs`、`root.pfs_ext/root.pfs`）。`root.pfs` 共 1,496,100,912 B、文件表 28,849 条：ogg 28,604、ast 136、lua 52、**png 44（全部在 `pa\ja\` 的 UI）**、sli 3、asb 3、iet 2、tbl 2、otf 1、ipt 1、ini 1。`image/` 前缀条目为 0，`bg_076` 为 0；所有条目 off+size 的最大值等于文件长度，没有截断。`root.pfs_ext/root.pfs` 只有一条 `script\k1_03.ast`（中文引号修正，比基础包多 2 B），不含任何图片；目录中也没有 `.000/.040`。`PackManager::OpenChain` 只加载基础包和 `<base>.000`…`.063`，不会读取 `root.pfs_ext/`。
+- 引擎链路：`lyc {file=:bg/bg_076_04_0}` → `LuaEngine::ResolvePackPath`（`src/script/lua_engine.cpp:1552`；`system/table/list_android.tbl` 定义 `image_path="image/"`、`mpath.image.bg="bg"`）→ `TagLyCreate`（`src/script/lua_tags_layer.cpp:54`）→ `Compositor::LoadImage`（`src/render/compositor.cpp:1361`）→ `PackManager::Read`（`src/pack/pack_manager.cpp:72`）→ `lyc: image not found: image/bg/bg_076_04_0`（`compositor.cpp:1374`）。失败发生在 PFS 查找，尚未进入解码、纹理、图层、shader 或合成；包内已有的 UI 图片能正常加载显示，说明后续渲染链路可用。`StageInt` 在本作取 WINDOWS=1280×720（`system.ini` 的 WINDOWS/ANDROID/SWITCH 相同），不是缩放/可见性导致。
+- 标题结论：HARUKAZE 是 Artemis/PF8（iMel 引擎，`FLIOFLOPRAN_t.exe` 5.28 MB；标题素材 `pa\ja\title\{base1,base2,btn,char,logo}.png` 在包内）；KR 版是 KiriKiri XP3（`bgimage.xp3`/`evimage.xp3`/`fgimage.xp3` 等，书想工作室），是不同发行版，不是同一资源集。未取得 Windows 原版标题截图，**标题样式未与原版核对**，本轮不改成 KR 样式。
+- 验收边界：更新后的 HARUKAZE App 已实测片头、标题、Start、点击推进、中文对白和独立 Save 启动；正文背景/CG 在补上含 `image/bg`、`image/ev`、`image/fg` 等资源的完整 `root.pfs`（或补丁包）前**无法**验收。换用完整包后按同样步骤复测即可。
+
+#### Kissrim：悬停闪烁是 `NSOpenGLView` 无条件 `flushBuffer` 交换陈旧缓冲
+
+- 根因：`Engine::Tick` 的 T2-2 重绘门控只在 revision/动画变化时 `Present()`，但 `ArctView` 的 `tick:` 每次定时器回调都无条件 `flushBuffer`。双缓冲下，没有新绘制时交换会把上一帧（甚至更早的画面）换到前台；一次悬停（`btn_over` → `lyprop clip`/`btn.cursor`）通常只产生一次状态变化，随后静止帧在两张缓冲间按 30 Hz 交替，表现就是按钮高亮/普通态高速闪烁。与授权逻辑、shader 无关；未改它们，也没有加防抖或禁用悬停动画。
+- 修复（`src/host/mac_main.mm`）：`Tick` 用 `DrawNow()` 记录 `presented_this_tick`；`tick:` 只在 `presented_this_tick` 为真时 `flushBuffer`。新增 `drawRect:`/`presentNow`、`reshape`、`update`、`viewDidChangeBackingProperties` 和 `windowDidDeminiaturize:`，在窗口曝光、缩放、恢复时立即重绘并请求下一次重绘，避免门控留下旧画面。显式设置 `wantsBestResolutionOpenGLSurface=YES`，与 Present 的 backing-pixel 视口一致（本机 Retina 2× 下默认已是 YES，显式设置保证旧系统一致）。`LuaEngine` 新增只读悬停诊断接口（`HoverId/MouseX/MouseY/HoverOverCount/HoverOutCount`）。
+- 诊断工具（默认关闭，仅测试用）：`--hidden` 创建真实 `NSOpenGLView` 但从不 order/激活（`NSApplicationActivationPolicyProhibited`），不产生可见窗口或焦点变化；隐藏运行静音、不弹原生对话框（需要输入的 `[dialog]` 用 `--test-input` 或使有界运行失败退出）。`--hover x,y@frame` 通过内部事件队列注入一次指针移动（与 `mouseMoved` 同一 `Pointer → DrainInput → SetMousePoint → HoverMove` 路径）。`ARTC_HOVER_PROBE=1` 每帧记录 hover/hit/rev/layers/over/out/presents/flushes/front hash，`ARTC_HOVER_PROBE_DIR` 保存首次出现的前台缓冲区域 PNG。`--exercise-view N` 在隐藏窗口内触发真实 AppKit expose、90% 缩放、恢复。正式 App 的 Info.plist/Launcher 参数未改变。
+- 修复前（600 帧，指针固定在 Start 按钮中心，帧 1801–2400）：`hover=500.d.1.0 hit=500.d.1.0` 恒定，`over=1 out=0`，`rev=1213 layers=21` 不变；`presents` 停在 806，`flushes` 每帧 +1（1801→2400）；前台按钮区域 hash 在 `5286d48c…` 与 `900fdb6f…` 每帧交替。像素核对：前者对应标题第 1 行（高亮 `clip_a`）Start 图，后者对应第 0 行（普通）Start 图，差异 46,948 px。即同一悬停状态在两张图间 30 Hz 闪烁，而 hover 事件没有抖动。
+- 修复后（同一输入，600 帧）：`presents=805 flushes=805`，仅首帧 `presented=1`，之后 `presented=0`；600 帧前台 hash 全为 `5286d48c…`；`over=1 out=0` 仍不变。另测悬停 Load（`500.d.3.0`）599 帧：单一 hash `675a5bab…`，`presents==flushes`（跨点击/正文的 999 条 probe 记录全部一致），normal 与 hovered 场景在 (47,939)–(763,1030) 共 61,784 px 变化，证明悬停高亮本身正常显示。
+- 点击/正文（正式 App 运行时，隐藏模式，`--test-input 测试`）：`click: hit='500.d.1.0' registered=yes` → `exec title_click` → 姓名输入 `accepted=1 len=6` → 正文快照非黑（1920×1080，97% 非黑，背景和人物在画面中）。全程 App 自报 `visible=no key=no appActive=no`，运行前后前台应用不变；独立 Save 副本与用户 `Save/` 均未被覆盖。
+- 重绘/缩放（`--exercise-view 2000`，隐藏窗口）：expose 使 `presents/flushes` 各 +2；90% 缩放后 region 590×196→528×176、hash 变化；恢复后回 590×196 且 hash 回到原值；全程 `presents==flushes`。最小化/恢复的真实 AppKit 事件未在隐藏窗口触发，列为未验证。
+- 交叉回归：`ctest` 43/43 通过（新增 `mac_hidden_requires_frame_limit`、`mac_exercise_view_requires_hidden`，既有 mac 选项测试保留；`mac_test_input_requires_headless` 的报错仍包含该子串）。
+
+#### 中文路径 vs 纯 ASCII 路径（受控实验）
+
+同一运行时、同一 `Game/`（符号链接，不复制/不修改原包）、各自独立 Save，隐藏或离屏运行：
+
+- HARUKAZE：中文原路径 `games/野良与皇女与流浪猫之心2-HARUKAZE/Game/root.pfs` vs ASCII 别名 `games/TEMP/artemis/path-ascii/nora/Game/root.pfs`；各 2300 帧、同一组 taps、独立空 Save。两者均 exit 0，产生**相同顺序的 17 条** `lyc: image not found`（10×bg/white、5×bg/black、1×image/sys/manual、1×bg/bg_076_04_0）；2300 帧快照逐像素相同（diff bbox 为空）；日志仅周期性 tween 诊断坐标因实时步进有差异。
+- Kissrim：ASCII 原路径 `games/Kissrim/Game/Kissrim.pfs` vs 中文别名 `games/TEMP/artemis/基斯里姆-中文路径/Game/Kissrim.pfs`；隐藏窗口、悬停 Load、同一测试档副本的独立 Save、各 2000 帧。两者各 200 条 probe 记录，全部 `front=675a5bab…`、`presents==flushes`、`over=1 out=0`，hover 行为一致，且都记录 `visible=no key=no appActive=no`。
+- 结论：外层路径中的中文/UTF-8 字符不影响 PF8 资源查找或缓冲交换。包内资源名不依赖外层路径；`NormalizeLookupKey`（`src/util/byteutil.h:53`）把 `\` 归一为 `/`、只对 ASCII A–Z 做小写化，`Find` 另有 Shift_JIS 回退；不做 NFC/NFD 归一化。HARUKAZE 的缺失资源在归一化后的文件表里根本没有 `image/` 条目（`bg_076` 也为 0），不是大小写、路径分隔符或 NFC/NFD 造成；Kissrim 的闪烁来自未绘制时的缓冲交换，与资源名或路径编码无关。本实验只改变外层目录，不改 Game 内资源名；所测目录名均为 NFC（CJK 表意文字在 NFD 下不变），未单独构造组合字符目录。
+
+#### 未验证项
+
+- 未取得 HARUKAZE 完整 image 资源包，背景/CG 不能验收；未取得 Windows 原版截图，HARUKAZE 标题样式未与原版核对（已确认与 KR 是不同发行版）。
+- 遵守“不抢焦点”，未启动可见窗口做人工交互：真实鼠标/键盘/手柄/触屏、从最小化恢复、被其他窗口遮挡后的曝光、可听音频和完整游戏流程未人工验收；隐藏窗口的等价 `draw + present + flushBuffer`、点击、姓名输入、标题/正文和缩放路径已验证。
+- 未改授权逻辑，Steamworks 授权行为不在本轮范围；未验证 Kissrim 全路线与手动存读档。
 
 ## 便携游戏目录
 

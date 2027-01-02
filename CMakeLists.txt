@@ -147,6 +147,14 @@ if(ARTC_BUILD_MAC_HOST)
             COMMAND artemis-mac missing.pfs --test-input sample)
         set_tests_properties(mac_test_input_requires_headless PROPERTIES
             PASS_REGULAR_EXPRESSION "test-input requires --headless" TIMEOUT 5)
+        add_test(NAME mac_hidden_requires_frame_limit
+            COMMAND artemis-mac missing.pfs --hidden)
+        set_tests_properties(mac_hidden_requires_frame_limit PROPERTIES
+            PASS_REGULAR_EXPRESSION "hidden requires --frames" TIMEOUT 5)
+        add_test(NAME mac_exercise_view_requires_hidden
+            COMMAND artemis-mac missing.pfs --exercise-view 10 --frames 30)
+        set_tests_properties(mac_exercise_view_requires_hidden PROPERTIES
+            PASS_REGULAR_EXPRESSION "exercise-view requires --hidden" TIMEOUT 5)
     endif()
     if(_artc_audio STREQUAL "APPLE")
         # artemis-mac recompiles the core sources itself and does not link

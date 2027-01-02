@@ -91,6 +91,14 @@ public:
     void PushKeyDown(int key);          // press (sets down + down edge)
     void PushKeyUp(int key);            // release (clears down, sets up edge)
     void SetMousePoint(float x, float y);
+    // Host diagnostics: current rollover target, last pointer position and
+    // how many rollover/rollout handlers actually fired. Used by the mac
+    // host's opt-in hover probe and regression tests.
+    const std::string &HoverId() const { return hover_id_; }
+    float MouseX() const { return mouse_x_; }
+    float MouseY() const { return mouse_y_; }
+    uint64_t HoverOverCount() const { return hover_over_count_; }
+    uint64_t HoverOutCount() const { return hover_out_count_; }
     void SetTouchCount(int count);
     // Run the frame-bound Lua work: the registered onEnterFrame handler
     // (framework "vsync"). Call once per presented frame, then EndFrame.
@@ -456,6 +464,7 @@ private:
     std::string drag_id_;
     bool drag_moved_ = false;
     std::string hover_id_;   // topmost rollover-owning layer under the pointer
+    uint64_t hover_over_count_ = 0, hover_out_count_ = 0;
     void HoverMove(float x, float y);
     float drag_origin_x_ = 0, drag_origin_y_ = 0;
     float drag_off_x_ = 0, drag_off_y_ = 0;

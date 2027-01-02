@@ -75,6 +75,21 @@ std::vector<ScriptedSnapshot> g_snapshot_list;
 std::vector<ScriptedSnapshot> g_snapshot_requests;
 long long g_exit_at_frame = 0;  // zero retains the interactive host contract
 
+// Dev-only scripted hover: `--hover x,y@frame` injects one internal pointer
+// move through the same queued event path as mouseMoved. Combined with
+// `--hidden` it exercises real NSOpenGLView buffer swaps without OS input
+// events, visible windows or focus changes.
+struct ScriptedHover {
+    float x = 0, y = 0;
+    long long frame = 0;
+};
+std::vector<ScriptedHover> g_scripted_hovers;
+// Dev-only hidden-window exercise: --exercise-view N forces an AppKit expose
+// at frame N, a 90% window resize at N+10 and restores it at N+20. The window
+// is never ordered or activated, so no visible window or focus change occurs.
+long long g_exercise_view_frame = 0;
+NSRect g_exercise_original_frame;
+
 bool ParseFrame(const std::string &text, long long &frame) {
     const auto result = std::from_chars(text.data(), text.data() + text.size(), frame);
     return result.ec == std::errc() && result.ptr == text.data() + text.size() && frame > 0;
@@ -123,6 +138,7 @@ struct Engine {
     int stage_w = 1280, stage_h = 720;
     std::string zero_if_unset;
     bool scheduled_boot = false, loose_first = false, headless = false;
+    bool hidden_window = false;
     std::deque<std::string> test_inputs;
     bool booted = false;
     uint64_t drawn_rev = ~0ull;   // redraw gate: last presented layer revision
@@ -132,6 +148,15 @@ struct Engine {
     std::set<std::string> completed_snapshots;
     long long completed_frame = 0;
     bool acceptance_reported = false;
+    // Dev-only hover diagnostics (ARTC_HOVER_PROBE, off by default). They
+    // measure what the window actually displays: presents, buffer swaps and a
+    // hash of the front-buffer region around the pointer.
+    bool hover_probe = false;
+    std::string hover_probe_dir;
+    uint64_t present_count = 0;
+    uint64_t flush_count = 0;
+    bool presented_this_tick = false;
+    std::set<uint64_t> probe_front_hashes;
 
     void FinishAcceptance() {
         if (!g_exit_at_frame || acceptance_reported) return;
@@ -182,14 +207,17 @@ struct Engine {
         // Native [dialog] host box: message-only alert, yes/no confirm, or
         // text input depending on the tag attributes set by the framework.
         ctx->lua().SetDialogHandler([this](artc::DialogRequest &req) -> bool {
-            if (headless) {
+            // Hidden runs must never create a visible modal either: they use
+            // scripted --test-input or fail the bounded run.
+            if (headless || hidden_window) {
                 if (req.has_input && !test_inputs.empty()) {
                     req.text = test_inputs.front();
                     test_inputs.pop_front();
                     req.accepted = true;
                     return true;
                 }
-                Log(kLogError, "headless: interactive dialog requires user input");
+                Log(kLogError, std::string(headless ? "headless" : "hidden") +
+                                   ": interactive dialog requires user input");
                 exit_code = 1;
                 exit_requested = true;
                 req.accepted = false;
@@ -363,11 +391,122 @@ struct Engine {
         ctx->compositor().Draw();
     }
 
-    void Tick(float backing_w, float backing_h, float points_w, float points_h) {
+    // Mark the next frame dirty. Window reshape/expose/restore paths call this
+    // so the redraw gate cannot leave a resized or uncovered drawable stale.
+    void RequestRedraw() { drawn_rev = ~0ull; }
+
+    void SetViewMetrics(float backing_w, float backing_h, float points_w,
+                        float points_h) {
         fb_w = backing_w;
         fb_h = backing_h;
         pt_w = points_w;
         pt_h = points_h;
+    }
+
+    // Inverse of MapPoint(): stage coordinates to view points, used by the
+    // scripted hover so it enters through the real queued event path.
+    void StageToView(float sx, float sy, float *px, float *py) const {
+        const float s = std::min(pt_w / stage_w, pt_h / stage_h);
+        const float vw = stage_w * s, vh = stage_h * s;
+        const float vx = (pt_w - vw) * 0.5f, vy = (pt_h - vh) * 0.5f;
+        *px = vx + sx / stage_w * vw;
+        *py = vy + sy / stage_h * vh;
+    }
+
+    // Draw the current compositor state into the default framebuffer and
+    // remember which revision it reflects. Only the caller may swap buffers
+    // after this returns true, so every flush is paired with a fresh draw.
+    bool DrawNow() {
+        if (!ctx || !ctx->Started()) return false;
+        Present();
+        drawn_rev = ctx->compositor().Revision();
+        ++present_count;
+        presented_this_tick = true;
+        return true;
+    }
+
+    // Dev-only (ARTC_HOVER_PROBE=1): after the view has swapped, record what
+    // the front buffer actually shows around the pointer. The compositor's
+    // scene FBO cannot expose a stale front/back swap; this can. One compact
+    // line is emitted per frame while a rollover layer is active.
+    void ProbeFrontBuffer() {
+        if (!hover_probe || !ctx || !ctx->Started()) return;
+        artc::LuaEngine &lua = ctx->lua();
+        const std::string hover = lua.HoverId();
+        if (hover.empty()) return;
+        const float mx = lua.MouseX(), my = lua.MouseY();
+        const float s = std::min(fb_w / stage_w, fb_h / stage_h);
+        if (!(s > 0) || fb_w < 1 || fb_h < 1) return;
+        const float vw = stage_w * s, vh = stage_h * s;
+        const float vx = (fb_w - vw) * 0.5f, vy = (fb_h - vh) * 0.5f;
+        const float px = vx + mx / stage_w * vw;
+        const float py_top = vy + my / stage_h * vh;
+        // A button-sized window around the pointer (stage px * backing scale).
+        const int half_w = std::max(1, (int)std::lround(240.0f * s));
+        const int half_h = std::max(1, (int)std::lround(80.0f * s));
+        const int x0 = std::max(0, (int)std::lround(px) - half_w);
+        const int y0 = std::max(0, (int)std::lround(fb_h - py_top) - half_h);
+        const int w = std::min((int)fb_w - x0, half_w * 2);
+        const int h = std::min((int)fb_h - y0, half_h * 2);
+        if (w <= 0 || h <= 0) return;
+        std::vector<uint8_t> pixels(size_t(w) * size_t(h) * 4);
+        GLint previous_fbo = 0;
+        glGetIntegerv(GL_FRAMEBUFFER_BINDING, &previous_fbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glReadBuffer(GL_FRONT);
+        glPixelStorei(GL_PACK_ALIGNMENT, 1);
+        glReadPixels(x0, y0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+        const GLenum error = glGetError();
+        glReadBuffer(GL_BACK);
+        glBindFramebuffer(GL_FRAMEBUFFER, previous_fbo);
+        // FNV-1a over the displayed region: stable iff the same image is shown.
+        uint64_t hash = 1469598103934665603ull;
+        for (uint8_t value : pixels) {
+            hash ^= value;
+            hash *= 1099511628211ull;
+        }
+        char hex[17];
+        std::snprintf(hex, sizeof(hex), "%016llx", (unsigned long long)hash);
+        const std::string hit = ctx->compositor().HitLayer(mx, my);
+        char line[768];
+        std::snprintf(line, sizeof(line),
+                      "hover-probe frame=%lld hover=%s hit=%s rev=%llu layers=%zu "
+                      "over=%llu out=%llu presents=%llu flushes=%llu presented=%d "
+                      "front=%s region=%dx%d@%d,%d err=0x%x",
+                      g_frame_index, hover.c_str(), hit.c_str(),
+                      (unsigned long long)ctx->compositor().Revision(),
+                      ctx->compositor().Layers().size(),
+                      (unsigned long long)lua.HoverOverCount(),
+                      (unsigned long long)lua.HoverOutCount(),
+                      (unsigned long long)present_count,
+                      (unsigned long long)flush_count,
+                      presented_this_tick ? 1 : 0, hex, w, h, x0, y0,
+                      (unsigned)error);
+        Log(kLogInfo, line);
+        // Optional visual evidence: first sighting of each distinct front image.
+        if (!hover_probe_dir.empty() && error == GL_NO_ERROR &&
+            probe_front_hashes.insert(hash).second) {
+            SnapshotImage image;
+            image.width = w;
+            image.height = h;
+            image.rgba.resize(pixels.size());
+            for (int y = 0; y < h; ++y)
+                std::copy_n(pixels.begin() + size_t(h - 1 - y) * size_t(w) * 4,
+                            size_t(w) * 4,
+                            image.rgba.begin() + size_t(y) * size_t(w) * 4);
+            std::vector<uint8_t> png;
+            if (image.EncodePng(w, h, png)) {
+                const std::string path =
+                    hover_probe_dir + "/front-" + hex + ".png";
+                if (WriteSnapshot(path, png))
+                    Log(kLogInfo, "hover-probe: front-buffer image -> " + path);
+            }
+        }
+    }
+
+    void Tick(float backing_w, float backing_h, float points_w, float points_h) {
+        SetViewMetrics(backing_w, backing_h, points_w, points_h);
+        presented_this_tick = false;
 
         if (ctx && ctx->Started() && ctx->lua().ConsumeResetRequest()) {
             artc::Log(kLogInfo, "mac host: reset requested; re-running boot chain");
@@ -388,6 +527,22 @@ struct Engine {
         DrainInput();
         if (ctx && ctx->Started()) {
             ++g_frame_index;
+            // Dev-only scripted hover (--hover x,y@frame): one queued move at
+            // a stage pixel, drained on the next frame like a real mouseMoved.
+            for (auto it = g_scripted_hovers.begin(); it != g_scripted_hovers.end();) {
+                if (it->frame == g_frame_index) {
+                    float px = 0, py = 0;
+                    StageToView(it->x, it->y, &px, &py);
+                    Log(kLogInfo, "mac host: scripted hover " +
+                                      std::to_string(int(it->x)) + "," +
+                                      std::to_string(int(it->y)) + " @" +
+                                      std::to_string(g_frame_index));
+                    Pointer(px, py, true, false);
+                    it = g_scripted_hovers.erase(it);
+                } else {
+                    ++it;
+                }
+            }
             // Dev-only scripted taps (--tap x,y@frame): stage pixels, one-shot.
             for (auto it = g_scripted_taps.begin(); it != g_scripted_taps.end();) {
                 if (it->frame == g_frame_index) {
@@ -432,10 +587,8 @@ struct Engine {
                 ctx->compositor().PendingAnimationMs(now) > 0 ||
                 ctx->compositor().TransitionActive() ||
                 ctx->compositor().PendingTextMs(now) > 0;
-            if (drawn_rev != ctx->compositor().Revision() || animating) {
-                Present();
-                drawn_rev = ctx->compositor().Revision();
-            }
+            if (drawn_rev != ctx->compositor().Revision() || animating)
+                DrawNow();
             if (!pending_snapshots.empty()) {
                 SnapshotImage image;
                 std::vector<uint8_t> png;
@@ -554,7 +707,42 @@ int KeyCodeForEvent(NSEvent *event) {
     const NSRect backing = [self convertRectToBacking:bounds];
     g_engine->Tick((float)backing.size.width, (float)backing.size.height,
                    (float)bounds.size.width, (float)bounds.size.height);
-    [[self openGLContext] flushBuffer];
+    // Swap only after Tick() actually completed a draw. NSOpenGLView keeps
+    // both buffers; an unconditional swap alternates a stale back buffer with
+    // the front whenever the redraw gate skipped drawing. A one-shot hover
+    // state change would then flash the pre-hover frame at half rate.
+    if (g_engine->presented_this_tick) {
+        [[self openGLContext] flushBuffer];
+        ++g_engine->flush_count;
+    }
+    if (g_engine->hover_probe) g_engine->ProbeFrontBuffer();
+    if (g_engine->hidden_window &&
+        (g_frame_index == 1 || g_engine->exit_requested)) {
+        artc::Log(kLogInfo,
+                  std::string("mac host: hidden window state frame=") +
+                      std::to_string(g_frame_index) +
+                      " visible=" + ([self.window isVisible] ? "yes" : "no") +
+                      " key=" + ([self.window isKeyWindow] ? "yes" : "no") +
+                      " appActive=" + ([NSApp isActive] ? "yes" : "no"));
+    }
+    if (g_engine->hidden_window && g_exercise_view_frame > 0) {
+        if (g_frame_index == g_exercise_view_frame) {
+            Log(kLogInfo, "mac host: view exercise: AppKit expose/display");
+            [self setNeedsDisplay:YES];
+            [self displayIfNeeded];
+        } else if (g_frame_index == g_exercise_view_frame + 10) {
+            const NSRect frame = [self.window frame];
+            g_exercise_original_frame = frame;
+            Log(kLogInfo, "mac host: view exercise: window resize 90%");
+            [self.window setFrame:NSMakeRect(frame.origin.x, frame.origin.y,
+                                             frame.size.width * 0.9,
+                                             frame.size.height * 0.9)
+                          display:YES];
+        } else if (g_frame_index == g_exercise_view_frame + 20) {
+            Log(kLogInfo, "mac host: view exercise: window resize restore");
+            [self.window setFrame:g_exercise_original_frame display:YES];
+        }
+    }
     if (g_engine->exit_requested) {
         g_engine->FinishAcceptance();
         if (g_exit_at_frame || g_engine->exit_code) {
@@ -567,6 +755,40 @@ int KeyCodeForEvent(NSEvent *event) {
                 context:nil subtype:0 data1:0 data2:0] atStart:NO];
         } else [NSApp terminate:nil];
     }
+}
+
+// AppKit asks for pixels outside the redraw-gated timer ticks too: window
+// expose, live resize, restore from miniaturize, or a backing-scale change.
+// Render the current scene immediately and swap once, so the drawable never
+// sits on an old buffer while waiting for a gate that may not open.
+- (void)presentNow {
+    if (!g_engine || !g_engine->ctx || !g_engine->ctx->Started()) return;
+    [[self openGLContext] makeCurrentContext];
+    const NSRect bounds = [self bounds];
+    const NSRect backing = [self convertRectToBacking:bounds];
+    g_engine->SetViewMetrics((float)backing.size.width, (float)backing.size.height,
+                             (float)bounds.size.width, (float)bounds.size.height);
+    if (!g_engine->DrawNow()) return;
+    [[self openGLContext] flushBuffer];
+    ++g_engine->flush_count;
+    if (g_engine->hover_probe) g_engine->ProbeFrontBuffer();
+}
+
+- (void)drawRect:(NSRect)dirtyRect { [self presentNow]; }
+
+- (void)reshape {
+    [super reshape];
+    if (g_engine) g_engine->RequestRedraw();
+}
+
+- (void)update {
+    [super update];
+    if (g_engine) g_engine->RequestRedraw();
+}
+
+- (void)viewDidChangeBackingProperties {
+    [super viewDidChangeBackingProperties];
+    if (g_engine) g_engine->RequestRedraw();
 }
 
 - (void)sendPointer:(NSEvent *)event down:(BOOL)down move:(BOOL)move {
@@ -618,24 +840,32 @@ int KeyCodeForEvent(NSEvent *event) {
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)app {
     return YES;
 }
+- (void)windowDidDeminiaturize:(NSNotification *)notification {
+    if (g_engine) g_engine->RequestRedraw();
+}
 @end
 
 int main(int argc, char **argv) {
     @autoreleasepool {
         if (argc < 2 || std::strcmp(argv[1], "--help") == 0) {
             std::fprintf(stderr,
-                         "usage: artemis-mac <game-dir|pack.pfs> [--os windows|android] [--headless --frames N [--test-input text]] [--loose-first] [--scheduled-boot] [--zero-if-unset g.name]\n"
+                         "usage: artemis-mac <game-dir|pack.pfs> [--os windows|android] [--headless|--hidden --frames N [--test-input text]] [--loose-first] [--scheduled-boot] [--zero-if-unset g.name]\n"
                          "  [--save-dir path] [--frames N | --exit-at-frame N]\n"
-                         "  [--tap x,y@frame]... [--snapshot out.png@frame]...\n"
+                         "  [--tap x,y@frame]... [--hover x,y@frame]... [--snapshot out.png@frame]...\n"
+                         "  [--hidden]  window never shown/activated, audio muted, no native dialogs (requires --frames)\n"
+                         "  [--exercise-view N]  hidden only: forced expose at N, 90%% resize at N+10, restore at N+20\n"
                          "Frames are positive, 1-based; exit follows snapshots at frame N.\n"
                          "Bounded runs fail if they exit before N or leave requested snapshots unfinished.\n"
                          "Tap coordinates must be finite and within signed int range.\n"
+                         "Hover queues one internal pointer move (stage pixels); no OS input events.\n"
+                         "ARTC_HOVER_PROBE=1 logs per-frame hover/present/flush/front-buffer hashes;\n"
+                         "ARTC_HOVER_PROBE_DIR=<new dir> also saves distinct front-buffer regions as PNG.\n"
                          "Snapshots must be new files; use a unique private output directory.\n");
             return argc < 2 ? 2 : 0;
         }
         std::string game_path = argv[1];
         std::string os = "windows";
-        bool scheduled_boot = false, loose_first = false, headless = false;
+        bool scheduled_boot = false, loose_first = false, headless = false, hidden = false;
         std::string zero_if_unset;
         std::string save_dir;
         std::deque<std::string> test_inputs;
@@ -647,10 +877,12 @@ int main(int argc, char **argv) {
         for (int i = 2; i < argc; ++i) {
             const std::string option = argv[i];
             if (option == "--headless") { headless = true; continue; }
+            if (option == "--hidden") { hidden = true; continue; }
             if (option == "--loose-first") { loose_first = true; continue; }
             if (option == "--scheduled-boot") { scheduled_boot = true; continue; }
             if (option != "--test-input" && option != "--zero-if-unset" && option != "--os" && option != "--save-dir" && option != "--tap" &&
-                option != "--snapshot" && option != "--frames" && option != "--exit-at-frame")
+                option != "--hover" && option != "--snapshot" && option != "--frames" &&
+                option != "--exit-at-frame" && option != "--exercise-view")
                 return bad("unknown option: " + option);
             if (i + 1 >= argc || !*argv[i + 1] || std::strncmp(argv[i + 1], "--", 2) == 0)
                 return bad("missing value for " + option);
@@ -679,6 +911,20 @@ int main(int argc, char **argv) {
                     !ParseCoordinate(value.substr(comma + 1, at - comma - 1), y) ||
                     !ParseFrame(value.substr(at + 1), frame)) return bad("invalid --tap: " + value);
                 g_scripted_taps.push_back({x, y, frame});
+            } else if (option == "--hover") {
+                float x = 0, y = 0;
+                long long frame = 0;
+                const auto comma = value.find(','), at = value.rfind('@');
+                if (comma == std::string::npos || at == std::string::npos || comma >= at ||
+                    !ParseCoordinate(value.substr(0, comma), x) ||
+                    !ParseCoordinate(value.substr(comma + 1, at - comma - 1), y) ||
+                    !ParseFrame(value.substr(at + 1), frame)) return bad("invalid --hover: " + value);
+                g_scripted_hovers.push_back({x, y, frame});
+            } else if (option == "--exercise-view") {
+                long long frame = 0;
+                if (!ParseFrame(value, frame) || g_exercise_view_frame)
+                    return bad("expected one positive --exercise-view frame: " + value);
+                g_exercise_view_frame = frame;
             } else if (option == "--snapshot") {
                 long long frame = 0;
                 const auto at = value.rfind('@');
@@ -699,11 +945,19 @@ int main(int argc, char **argv) {
         }
         for (const auto &tap : g_scripted_taps)
             if (g_exit_at_frame && tap.frame > g_exit_at_frame) return bad("tap is after exit frame");
+        for (const auto &hover : g_scripted_hovers)
+            if (g_exit_at_frame && hover.frame > g_exit_at_frame) return bad("hover is after exit frame");
         for (const auto &snapshot : g_snapshot_list)
             if (g_exit_at_frame && snapshot.frame > g_exit_at_frame) return bad("snapshot is after exit frame");
 
-        if (!headless && !test_inputs.empty()) return bad("--test-input requires --headless");
+        if (!headless && !hidden && !test_inputs.empty())
+            return bad("--test-input requires --headless or --hidden");
         if (headless && !g_exit_at_frame) return bad("--headless requires --frames N");
+        if (hidden && headless) return bad("--hidden is a windowed option; omit --headless");
+        if (hidden && !g_exit_at_frame) return bad("--hidden requires --frames N");
+        if (g_exercise_view_frame &&
+            (!hidden || !g_exit_at_frame || g_exercise_view_frame + 20 > g_exit_at_frame))
+            return bad("--exercise-view requires --hidden and 20 frames of headroom");
         if (!save_dir.empty()) {
             std::error_code ec;
             fs::create_directories(save_dir, ec);
@@ -715,16 +969,25 @@ int main(int argc, char **argv) {
         engine->zero_if_unset = zero_if_unset;
         engine->scheduled_boot = scheduled_boot;
         engine->loose_first = loose_first;
+        engine->hidden_window = hidden;
+        if (const char *probe = std::getenv("ARTC_HOVER_PROBE"))
+            engine->hover_probe = probe[0] != '\0' && std::strcmp(probe, "0") != 0;
+        if (const char *probe_dir = std::getenv("ARTC_HOVER_PROBE_DIR"))
+            engine->hover_probe_dir = probe_dir;
         if (!engine->Open(game_path, os, save_dir)) {
             engine->exit_code = 1;
             engine->FinishAcceptance();
             return 1;
         }
+        // Background diagnostics stay silent: the Apple backend still
+        // decodes/advances (so script audio waits behave), but writes zeros.
+        if (hidden) engine->ctx->audio().MuteNewVoices();
         if (headless) return RunOffscreen(std::move(engine));
         g_engine = engine.get();
 
         [NSApplication sharedApplication];
-        [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+        [NSApp setActivationPolicy:hidden ? NSApplicationActivationPolicyProhibited
+                                          : NSApplicationActivationPolicyRegular];
         ArctAppDelegate *delegate = [[ArctAppDelegate alloc] init];
         [NSApp setDelegate:delegate];
 
@@ -752,12 +1015,19 @@ int main(int argc, char **argv) {
         NSOpenGLPixelFormat *pixel_format =
             [[NSOpenGLPixelFormat alloc] initWithAttributes:attrs];
         ArctView *view = [[ArctView alloc] initWithFrame:frame pixelFormat:pixel_format];
+        // Present() renders in backing pixels; request the matching surface so
+        // Retina displays do not receive a point-sized quadrant.
+        [view setWantsBestResolutionOpenGLSurface:YES];
         [window setContentView:view];
-        [window makeFirstResponder:view];
-        [window center];
-        [window makeKeyAndOrderFront:nil];
-        [NSApp activateIgnoringOtherApps:YES];
-        [window setAcceptsMouseMovedEvents:YES];
+        if (!hidden) {
+            [window makeFirstResponder:view];
+            [window center];
+            [window makeKeyAndOrderFront:nil];
+            [NSApp activateIgnoringOtherApps:YES];
+            [window setAcceptsMouseMovedEvents:YES];
+        } else {
+            Log(kLogInfo, "mac host: hidden window mode: never ordered or activated");
+        }
 
         NSTimer *timer = [NSTimer timerWithTimeInterval:1.0 / 60.0
                                                  target:view

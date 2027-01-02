@@ -1928,6 +1928,8 @@ void LuaEngine::HoverMove(float x, float y) {
         for (const auto &kv : attrs)
             if ((kv.first == "function" || kv.first == alias) && !kv.second.empty()) {
                 Log(kLogInfo, std::string("hover: ") + type + " " + layer + " -> " + kv.second);
+                if (std::strcmp(type, "rollover") == 0) ++hover_over_count_;
+                else if (std::strcmp(type, "rollout") == 0) ++hover_out_count_;
                 CallEvent(kv.second, attrs, true);
                 break;
             }
