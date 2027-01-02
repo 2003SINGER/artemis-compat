@@ -3,6 +3,7 @@ import Darwin
 
 func fail(_ reason: String) -> Never {
     fputs(reason + "\n", stderr)
+    if CommandLine.arguments.contains("--headless") { exit(1) }
     let alert = NSAlert()
     alert.messageText = "Artemis"
     alert.informativeText = reason

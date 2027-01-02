@@ -17,6 +17,20 @@ std::filesystem::path LoosePath(const std::string& base, std::string name) {
     for(const auto& part:relative) if(part=="..") return {};
     return std::filesystem::path(base).parent_path()/relative;
 }
+
+bool LocalFile(const std::filesystem::path &path, const std::filesystem::path &base,
+               bool restrict_to_game) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (path.empty() || !fs::is_regular_file(path, ec)) return false;
+    if (!restrict_to_game) return true;
+    const auto root = fs::canonical(base.has_parent_path() ? base.parent_path() : fs::path("."), ec);
+    if (ec) return false;
+    const auto file = fs::canonical(path, ec);
+    if (ec) return false;
+    const auto relative = file.lexically_relative(root);
+    return !relative.empty() && *relative.begin() != "..";
+}
 }
 
 bool PackManager::OpenChain(const std::string &base_path,
@@ -56,14 +70,20 @@ bool PackManager::OpenChain(const std::string &base_path,
 }
 
 bool PackManager::Read(const std::string &name, std::vector<uint8_t> &out) const {
+    if (provider_.loose_first && ReadLoose(name, out)) return true;
     // later-pack-wins: walk the chain backwards
     for (auto it = packs_.rbegin(); it != packs_.rend(); ++it) {
         if ((*it)->Read(name, out)) return true;
     }
+    return !provider_.loose_first && ReadLoose(name, out);
+}
+
+bool PackManager::ReadLoose(const std::string &name, std::vector<uint8_t> &out) const {
     // Games commonly distribute movies beside the PFS rather than inside it.
     const auto path=LoosePath(base_path_,name);
     if(path.empty()) return false;
     if (provider_.read) return provider_.read(path, out);
+    if (!LocalFile(path, base_path_, provider_.loose_first)) return false;
     std::ifstream input(path,std::ios::binary|std::ios::ate);
     if(!input) return false;
     const auto size=input.tellg();
@@ -81,7 +101,7 @@ bool PackManager::Exists(const std::string &name) const {
         if ((*it)->Find(name, e)) return true;
     }
     const auto path=LoosePath(base_path_,name);
-    std::error_code error;
+    if (path.empty()) return false;
     if (provider_.openRead) {
         const int fd = provider_.openRead(path);
         if (fd < 0) return false;
@@ -90,7 +110,7 @@ bool PackManager::Exists(const std::string &name) const {
 #endif
         return true;
     }
-    return !path.empty() && std::filesystem::is_regular_file(path,error);
+    return LocalFile(path, base_path_, provider_.loose_first);
 }
 
 std::string PackManager::FindFont() const {

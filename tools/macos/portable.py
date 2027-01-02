@@ -19,6 +19,8 @@ def main():
     parser.add_argument("--pack", default="root.pfs")
     parser.add_argument("--id", required=True)
     parser.add_argument("--icon", type=Path, help="Local PNG icon")
+    parser.add_argument("--loose-first", action="store_true",
+                        help="Prefer local files beside the PFS, including scripts. Trusted games only.")
     parser.add_argument("--scheduled-boot", action="store_true")
     parser.add_argument("--zero-if-unset")
     args = parser.parse_args()
@@ -32,6 +34,8 @@ def main():
     if dest.exists() or dest.is_symlink():
         parser.error(f"Refusing to replace {dest}")
     options = ["--scheduled-boot"] if args.scheduled_boot else []
+    if args.loose_first:
+        options.append("--loose-first")
     if args.zero_if_unset:
         if not re.fullmatch(r"g\.[A-Za-z0-9_]+", args.zero_if_unset):
             parser.error("Expected g.name")

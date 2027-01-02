@@ -24,6 +24,8 @@ public:
         std::function<bool(const std::string &, std::vector<std::string> &)> list;
         // Read a loose sidecar file. Packed entries do not use this callback.
         std::function<bool(const std::string &, std::vector<uint8_t> &)> read;
+        // Explicit desktop policy for trusted game directories. Includes scripts.
+        bool loose_first = false;
     };
     // `base_path` is the main pack; patch packs `base_path.000` and upward are
     // opened while they exist. All packs share `key`.
@@ -31,7 +33,7 @@ public:
     bool OpenChain(const std::string &base_path, const std::vector<uint8_t> &key,
                    const FileProvider &provider);
 
-    // Resolve a name across the chain (patch packs win). Returns the content.
+    // Resolve a name across the chain (patch packs win by default). Returns the content.
     bool Read(const std::string &name, std::vector<uint8_t> &out) const;
     bool Exists(const std::string &name) const;
 
@@ -43,6 +45,7 @@ public:
     const std::string &PackPath() const { return base_path_; }
 
 private:
+    bool ReadLoose(const std::string &name, std::vector<uint8_t> &out) const;
     std::vector<std::unique_ptr<Pf8Reader>> packs_;
     std::string base_path_;
     FileProvider provider_;

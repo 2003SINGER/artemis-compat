@@ -138,6 +138,16 @@ if(ARTC_BUILD_MAC_HOST)
     target_compile_options(artemis-mac PRIVATE -Wno-deprecated-declarations)
     target_link_libraries(artemis-mac PRIVATE artemis_deps
         "-framework Cocoa" "-framework OpenGL")
+    if(ARTC_BUILD_TESTS)
+        add_test(NAME mac_headless_requires_frame_limit
+            COMMAND artemis-mac missing.pfs --headless)
+        set_tests_properties(mac_headless_requires_frame_limit PROPERTIES
+            PASS_REGULAR_EXPRESSION "headless requires --frames" TIMEOUT 5)
+        add_test(NAME mac_test_input_requires_headless
+            COMMAND artemis-mac missing.pfs --test-input sample)
+        set_tests_properties(mac_test_input_requires_headless PROPERTIES
+            PASS_REGULAR_EXPRESSION "test-input requires --headless" TIMEOUT 5)
+    endif()
     if(_artc_audio STREQUAL "APPLE")
         # artemis-mac recompiles the core sources itself and does not link
         # artemis_platform, so carry the audio backend's frameworks here.

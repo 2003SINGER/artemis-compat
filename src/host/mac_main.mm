@@ -6,7 +6,7 @@
 // NSTimer. Mouse/keyboard events feed the same normalized input model as the
 // Android JNI host, so the button/lyevent flow behaves identically.
 //
-//   artemis-mac <game-dir|pack.pfs> [--os windows|android] [--scheduled-boot] [--zero-if-unset g.name]
+//   artemis-mac <game-dir|pack.pfs> [--os windows|android] [--headless --frames N [--test-input text]] [--loose-first] [--scheduled-boot] [--zero-if-unset g.name]
 //
 // The compositor is compiled with ARTC_HAS_GLES for this target; the GLES2
 // calls are mapped onto desktop GL by render/gles2_headers.h and the GLSL ES
@@ -27,6 +27,9 @@
 #include "script/lua_engine.h"
 #include "util/snapshot_image.h"
 
+#include "audio/audio.h"
+#include <chrono>
+#include <thread>
 #include <algorithm>
 #include <cerrno>
 #include <charconv>
@@ -119,7 +122,8 @@ struct Engine {
     std::unique_ptr<artc::EngineContext> ctx;
     int stage_w = 1280, stage_h = 720;
     std::string zero_if_unset;
-    bool scheduled_boot = false;
+    bool scheduled_boot = false, loose_first = false, headless = false;
+    std::deque<std::string> test_inputs;
     bool booted = false;
     uint64_t drawn_rev = ~0ull;   // redraw gate: last presented layer revision
     bool exit_requested = false;
@@ -157,7 +161,9 @@ struct Engine {
     bool Open(const std::string &game_path, const std::string &os,
               const std::string &save_dir) {
         ctx = std::make_unique<artc::EngineContext>();
-        if (!ctx->Open(game_path, os, {}, save_dir)) {
+        artc::PackManager::FileProvider files;
+        files.loose_first = loose_first;
+        if (!ctx->Open(game_path, os, {}, save_dir, files)) {
             ctx.reset();
             return false;
         }
@@ -175,7 +181,20 @@ struct Engine {
 
         // Native [dialog] host box: message-only alert, yes/no confirm, or
         // text input depending on the tag attributes set by the framework.
-        ctx->lua().SetDialogHandler([](artc::DialogRequest &req) -> bool {
+        ctx->lua().SetDialogHandler([this](artc::DialogRequest &req) -> bool {
+            if (headless) {
+                if (req.has_input && !test_inputs.empty()) {
+                    req.text = test_inputs.front();
+                    test_inputs.pop_front();
+                    req.accepted = true;
+                    return true;
+                }
+                Log(kLogError, "headless: interactive dialog requires user input");
+                exit_code = 1;
+                exit_requested = true;
+                req.accepted = false;
+                return false;
+            }
             g_dialog_open = YES;
             bool accepted = false;
             @autoreleasepool {
@@ -328,8 +347,9 @@ struct Engine {
         }
     }
 
+    GLuint target_fbo = 0;
     void Present() {
-        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glBindFramebuffer(GL_FRAMEBUFFER, target_fbo);
         glDisable(GL_SCISSOR_TEST);
         glDisable(GL_DEPTH_TEST);
         glDisable(GL_CULL_FACE);
@@ -447,6 +467,48 @@ struct Engine {
     }
 };
 
+// Offscreen tests never create NSApplication, a window or OS input events.
+int RunOffscreen(std::unique_ptr<Engine> engine) {
+    NSOpenGLPixelFormatAttribute attrs[] = {
+        NSOpenGLPFAAccelerated, NSOpenGLPFAColorSize, 24, NSOpenGLPFAAlphaSize, 8,
+        NSOpenGLPFAOpenGLProfile, NSOpenGLProfileVersionLegacy, 0};
+    NSOpenGLPixelFormat *format = [[NSOpenGLPixelFormat alloc] initWithAttributes:attrs];
+    NSOpenGLContext *gl = format ? [[NSOpenGLContext alloc] initWithFormat:format shareContext:nil] : nil;
+    if (!gl) { Log(kLogError, "headless: no GL context"); return 1; }
+    [gl makeCurrentContext];
+    const int w = engine->stage_w, h = engine->stage_h;
+    GLuint color = 0, fbo = 0;
+    glGenRenderbuffers(1, &color);
+    glBindRenderbuffer(GL_RENDERBUFFER, color);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, w, h);
+    glGenFramebuffers(1, &fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, color);
+    if (fbo && glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE) {
+        engine->target_fbo = fbo;
+        engine->ctx->audio().MuteNewVoices();
+        using Clock = std::chrono::steady_clock;
+        while (!engine->exit_requested) {
+            const auto start = Clock::now();
+            @autoreleasepool {
+                engine->Tick(w, h, w, h);
+                glFlush();
+            }
+            std::this_thread::sleep_until(start + std::chrono::microseconds(16667));
+        }
+    } else {
+        Log(kLogError, "headless: incomplete framebuffer");
+        engine->exit_code = 1;
+    }
+    engine->FinishAcceptance();
+    const int result = engine->exit_code;
+    engine.reset();
+    glDeleteFramebuffers(1, &fbo);
+    glDeleteRenderbuffers(1, &color);
+    [NSOpenGLContext clearCurrentContext];
+    return result;
+}
+
 Engine *g_engine = nullptr;
 
 int KeyCodeForEvent(NSEvent *event) {
@@ -562,7 +624,7 @@ int main(int argc, char **argv) {
     @autoreleasepool {
         if (argc < 2 || std::strcmp(argv[1], "--help") == 0) {
             std::fprintf(stderr,
-                         "usage: artemis-mac <game-dir|pack.pfs> [--os windows|android] [--scheduled-boot] [--zero-if-unset g.name]\n"
+                         "usage: artemis-mac <game-dir|pack.pfs> [--os windows|android] [--headless --frames N [--test-input text]] [--loose-first] [--scheduled-boot] [--zero-if-unset g.name]\n"
                          "  [--save-dir path] [--frames N | --exit-at-frame N]\n"
                          "  [--tap x,y@frame]... [--snapshot out.png@frame]...\n"
                          "Frames are positive, 1-based; exit follows snapshots at frame N.\n"
@@ -573,9 +635,10 @@ int main(int argc, char **argv) {
         }
         std::string game_path = argv[1];
         std::string os = "windows";
-        bool scheduled_boot = false;
+        bool scheduled_boot = false, loose_first = false, headless = false;
         std::string zero_if_unset;
         std::string save_dir;
+        std::deque<std::string> test_inputs;
         auto bad = [](const std::string &message) {
             std::fprintf(stderr, "artemis-mac: %s\n", message.c_str());
             return 2;
@@ -583,14 +646,18 @@ int main(int argc, char **argv) {
         if (game_path.rfind("--", 0) == 0) return bad("expected game path, got option: " + game_path);
         for (int i = 2; i < argc; ++i) {
             const std::string option = argv[i];
+            if (option == "--headless") { headless = true; continue; }
+            if (option == "--loose-first") { loose_first = true; continue; }
             if (option == "--scheduled-boot") { scheduled_boot = true; continue; }
-            if (option != "--zero-if-unset" && option != "--os" && option != "--save-dir" && option != "--tap" &&
+            if (option != "--test-input" && option != "--zero-if-unset" && option != "--os" && option != "--save-dir" && option != "--tap" &&
                 option != "--snapshot" && option != "--frames" && option != "--exit-at-frame")
                 return bad("unknown option: " + option);
             if (i + 1 >= argc || !*argv[i + 1] || std::strncmp(argv[i + 1], "--", 2) == 0)
                 return bad("missing value for " + option);
             const std::string value = argv[++i];
-            if (option == "--zero-if-unset") {
+            if (option == "--test-input") {
+                test_inputs.push_back(value);
+            } else if (option == "--zero-if-unset") {
                 if (value.rfind("g.", 0) != 0 || value.size() == 2 || !zero_if_unset.empty())
                     return bad("expected a single g. variable");
                 zero_if_unset = value;
@@ -635,14 +702,25 @@ int main(int argc, char **argv) {
         for (const auto &snapshot : g_snapshot_list)
             if (g_exit_at_frame && snapshot.frame > g_exit_at_frame) return bad("snapshot is after exit frame");
 
+        if (!headless && !test_inputs.empty()) return bad("--test-input requires --headless");
+        if (headless && !g_exit_at_frame) return bad("--headless requires --frames N");
+        if (!save_dir.empty()) {
+            std::error_code ec;
+            fs::create_directories(save_dir, ec);
+            if (ec) return bad("cannot create save directory: " + save_dir);
+        }
         auto engine = std::make_unique<Engine>();
+        engine->headless = headless;
+        engine->test_inputs = std::move(test_inputs);
         engine->zero_if_unset = zero_if_unset;
         engine->scheduled_boot = scheduled_boot;
+        engine->loose_first = loose_first;
         if (!engine->Open(game_path, os, save_dir)) {
             engine->exit_code = 1;
             engine->FinishAcceptance();
             return 1;
         }
+        if (headless) return RunOffscreen(std::move(engine));
         g_engine = engine.get();
 
         [NSApplication sharedApplication];
@@ -650,7 +728,11 @@ int main(int argc, char **argv) {
         ArctAppDelegate *delegate = [[ArctAppDelegate alloc] init];
         [NSApp setDelegate:delegate];
 
-        const NSRect frame = NSMakeRect(0, 0, engine->stage_w, engine->stage_h);
+        // Keep the logical canvas intact even on smaller laptop displays.
+        const NSSize available = [[NSScreen mainScreen] visibleFrame].size;
+        const double scale = std::min(1.0, std::min(available.width * 0.95 / engine->stage_w,
+                                                   available.height * 0.90 / engine->stage_h));
+        const NSRect frame = NSMakeRect(0, 0, engine->stage_w * scale, engine->stage_h * scale);
         NSWindow *window = [[NSWindow alloc]
             initWithContentRect:frame
                       styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |

@@ -42,8 +42,16 @@ public:
     void PauseAll();
     void ResumeAll();
 
+#ifdef __APPLE__
+    // Configure before playback. AudioUnit still drains streams and reports completion.
+    void MuteNewVoices() { mute_new_voices_ = true; }
+#endif
+
 private:
     Impl *impl_;
+#ifdef __APPLE__
+    bool mute_new_voices_ = false;
+#endif
 };
 
 } // namespace artc

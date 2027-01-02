@@ -71,11 +71,11 @@ std::string EngineContext::ResolvePack(const std::string &data_dir,
     return packs.front();
 }
 
-// Stage size lives in the ANDROID section on every tested title; WINDOWS is
-// the historical fallback.
+// Match the requested Windows canvas. Other hosts keep Android-first fallback.
 int EngineContext::StageInt(const char *key, int fallback) const {
-    int v = ini_.GetInt("ANDROID", key, 0);
-    if (v <= 0) v = ini_.GetInt("WINDOWS", key, 0);
+    const bool windows = os_id_ == "windows";
+    int v = ini_.GetInt(windows ? "WINDOWS" : "ANDROID", key, 0);
+    if (v <= 0) v = ini_.GetInt(windows ? "ANDROID" : "WINDOWS", key, 0);
     return v > 0 ? v : fallback;
 }
 

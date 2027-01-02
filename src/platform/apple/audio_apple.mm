@@ -55,6 +55,7 @@ struct Voice {
     std::atomic<bool> finished{false};
     std::atomic<bool> started{false};
     std::mutex mutex;              // serializes the render callback vs disposal
+    bool muted = false;
     int sample_rate = 0;
     std::atomic<int> vol1000{1000};
     std::atomic<int> pan1000{0};
@@ -90,6 +91,10 @@ OSStatus OnRender(void *inRefCon, AudioUnitRenderActionFlags *,
         std::memset(static_cast<uint8_t *>(buf.mData) + bytes, 0,
                     buf.mDataByteSize - bytes);
     if (v->source->Ended()) v->finished = true;
+    if (v->muted) {
+        std::memset(buf.mData, 0, buf.mDataByteSize);
+        return noErr;
+    }
     ApplyStereoPan(out, written, v->pan1000.load(std::memory_order_relaxed));
     const float gain = VolumeToGain(v->vol1000.load(std::memory_order_relaxed));
     if (gain < 1.0f) {
@@ -269,6 +274,7 @@ bool Audio::Play(const std::string &key, const std::string &file, bool loop, int
 bool Audio::PlayStream(const std::string& key, std::unique_ptr<PcmStream> source, int vol) {
     if (!source) return false;
     auto voice = std::make_unique<Voice>();
+    voice->muted = mute_new_voices_;
     voice->source = std::move(source);
     const int sample_rate = voice->source->SampleRate();
     voice->total_frames = voice->source->FrameCount();

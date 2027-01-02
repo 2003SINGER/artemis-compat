@@ -31,19 +31,22 @@ python3 tools/macos/portable.py "$ROOT" "$BUILD/artemis-mac" --id mygame --pack 
 可用 `--icon 图标.png` 指定本地图片。[构建器](tools/macos/portable.py) 会拒绝覆盖已有应用。启动器按自身位置找 `Game/<包名>` 和 `Save/`，自动创建存档目录。移动时保留原包旁的编号补丁和视频。应用采用本地签名，动态链接构建机的 FFmpeg，换 Mac 需核对 `otool -L` 显示的依赖。外层 `Patches/` 仍属设计方案。
 
 - 《野良与皇女与流浪猫之心 2》HARUKAZE 版使用 `root.pfs`。已验证片头、标题、Start、点击推进和中文对白。移动到带空格的中文路径后，重启成功读取 `Save/system.dat`。剧情存档跨端互读未验收。
-- Kissrim 使用 `Kissrim.pfs` 和原有 `.000`、`.040`。实验参数 `--scheduled-boot` 通过帧循环执行首个 IET，使初始化子程序先返回。`--zero-if-unset g.win32x64` 只在变量缺失时补零。两项默认关闭，可传给构建器或 Mac 宿主。Mac 已实测加载 21 个 PC 效果文件，未验证全部效果的视觉一致性。X55 的 batch4 宿主与此构建有差异。
-- 原生宿主已补齐 `e:convertEncoding`。这份样本在原生宿主的 `steam.lua:35` 请求退出。独立核对 EXE 和两个 DLL 的 CRC-32 均符合配置。宿主缺少 `file_crc` 及 Steamworks 原生调用支持，不能将空返回值视为成功。此结果不能判断 Windows 版是否需要预先打开 Steam。
+- Kissrim 使用原生 `artemis-mac` 和原目录的 `Kissrim.pfs`、`.000`、`.040`。Windows 模式优先使用 `system.ini` 中的 Windows 画布，实测 1920×1080。窗口可缩放，点击和渲染共用逻辑坐标。Mac 正式构建加 `-DARTC_AUDIO_BACKEND=APPLE` 启用 AudioUnit。默认桌面测试构建只有静音音频接口。
+- `--loose-first` 是可选的本地资源优先模式。仅用于可信游戏目录，同名脚本也能覆盖包内版本。没有同名文件时依次读编号补丁和基础包。未开启时保留旧顺序。只读游戏目录，存档单独写到 `Save/`。Windows 版生成的系统档在本次测试中未被兼容引擎识别，跨端测试请使用副本。
+- 这份样本的原生签名 App 已通过离屏实测，覆盖简中选择、重启读取语言设置、标题、Start、姓名输入、确认和首段中文正文。未验收手动存读档、全路线与实际听感。初始化时仍记录缺少 `authentication` 函数的 Lua 异常，脚本回调中断后引擎继续执行。未实现或验证 Steamworks 服务，不能据此判断授权状态或推断其他发行版本的兼容性。
 
-### 使用本机 CrossOver 运行 Windows 版
+### macOS 后台测试
 
-对于把存档写到 EXE 旁 `savedata/` 的可信版本，可用单独的 [CrossOver 启动器](tools/macos/CrossOver.swift)。它直接启动 Windows EXE，不使用原生兼容引擎。需要安装可用的 `/Applications/CrossOver.app`。本机用 CrossOver 26.3 和现有 Kissrim 游戏目录，未手动启动 Steam 即进入语言选择，生成了 `Save/saveg.dat`、`Save/system.dat`。尚未验证剧情、手动存读档及其他版本。
+直接运行宿主并指定 `--headless --frames N`。离屏模式不创建窗口，不发送系统输入事件。Apple 音频仍按时解码并将输出清零，让等待音效的脚本可以继续。测试使用新的输出目录，避免玩家存档或历史截图被覆盖。
 
 ```sh
-python3 tools/macos/crossover.py "$ROOT" Kissrim.exe --id kissrim
+mkdir -p "$RUN"
+"$BUILD/artemis-mac" "$ROOT/Game/root.pfs" --os windows \
+  --headless --frames 600 --save-dir "$RUN/Save" \
+  --snapshot "$RUN/frame.png@590" > "$RUN/run.log" 2>&1
 ```
 
-`ROOT` 指单作目录。可追加 `--icns 本地图标.icns`。已有同名 App 时构建器会停止。每款游戏使用独立的 `--id`。首次启动在 `~/Library/Caches/local.portable.<id>.cx/Bottles/` 创建专用容器。启动器在容器内重建到 `Game/` 各项的链接，把 `savedata/` 指向同级 `Save/`，不复制游戏包。原先的 `Game/savedata/` 不会自动导入。只适用于已核对存档路径的游戏。软链接不能隔离不可信的程序。移动时保留 App、Game 和 Save，关闭游戏后再清理容器。
-
+按实际包名替换 `root.pfs`。可用 `--tap x,y@frame` 在引擎内点击，`--test-input 文本` 依次提供测试输入框答案。未提供答案或遇到交互确认框时，测试报错退出。帧数和截图完成只证明测试跑完，仍需核对画面和日志。
 
 ## 便携游戏目录
 

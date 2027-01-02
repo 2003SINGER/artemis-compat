@@ -79,7 +79,7 @@ int main() {
         std::ofstream out(dir / "root.pfs", std::ios::binary);
         out.write(reinterpret_cast<const char *>(bytes.data()), bytes.size());
     };
-    write(a, {{"system.ini", "[ANDROID]\nWIDTH=640\nHEIGHT=480\n"},
+    write(a, {{"system.ini", "[ANDROID]\nWIDTH=640\nHEIGHT=480\n[WINDOWS]\nWIDTH=1920\nHEIGHT=1080\n"},
               {"system/first.iet", "[lua]\ncontext_marker=17\n[/lua]\n"}});
     write(b, {{"system/first.iet", "[lua]\ncontext_marker=23\n[/lua]\n"}});
     artc::EngineContext ctx;
@@ -109,6 +109,26 @@ int main() {
     ctx.Shutdown();
     Check(!ctx.Opened() && !ctx.Started(), "shutdown is idempotent");
     Check(artc::EngineContext::Current() == nullptr, "shutdown removes registry entry");
+    std::ofstream(a / "system.ini") << "[WINDOWS]\nWIDTH=960\nHEIGHT=540\n";
+    Check(ctx.Open(a.string(), "windows") && ctx.stageW() == 1920 && ctx.stageH() == 1080,
+          "Windows selects its own packed canvas by default");
+    ctx.Shutdown();
+    artc::PackManager::FileProvider local;
+    local.loose_first = true;
+    Check(ctx.Open(a.string(), "windows", {}, saves.string(), local) &&
+          ctx.stageW() == 960 && ctx.stageH() == 540, "explicit sidecar priority");
+    std::vector<uint8_t> content;
+    Check(ctx.packs().Read("system/first.iet", content) && !content.empty(),
+          "missing sidecar falls through to packed data");
+    std::ofstream(a / "blank.txt");
+    Check(ctx.packs().Read("blank.txt", content) && content.empty(), "empty local file");
+    std::error_code link_error;
+    fs::create_symlink(b / "root.pfs", a / "outside", link_error);
+    if (!link_error)
+        Check(!ctx.packs().Exists("outside") && !ctx.packs().Read("outside", content),
+              "local override cannot escape through a symlink");
+    ctx.Shutdown();
+    fs::remove(a / "system.ini");
     Check(ctx.Open(b.string(), "ohos", {}, saves.string()), "reopen another game");
     Check(ctx.stageW() == 1280 && ctx.stageH() == 720, "new game does not inherit old ini");
     Check(ctx.Start(false) && ctx.BootFramework(), "boot with explicit save directory");
