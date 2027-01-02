@@ -106,8 +106,44 @@ static bool ParseTap(const std::string &s, DriveTap *out) {
     return true;
 }
 
+struct DriveKey {
+    int frame = 0;
+    int key = 0;
+    bool down = false;
+    bool up = false;
+};
+
+static bool ParseKeySpec(const std::string &s, DriveKey *out) {
+    // key[@frame] | key:down@frame | key:up@frame
+    std::string body = s;
+    int frame = 0;
+    const size_t at = body.rfind('@');
+    if (at != std::string::npos) {
+        frame = std::atoi(body.c_str() + at + 1);
+        body.resize(at);
+    }
+    bool down = true, up = true;
+    const size_t colon = body.rfind(':');
+    if (colon != std::string::npos) {
+        const std::string mode = body.substr(colon + 1);
+        if (mode == "down") { down = true; up = false; }
+        else if (mode == "up") { down = false; up = true; }
+        else if (mode == "hold") { down = true; up = false; }
+        else if (mode == "press") { down = true; up = true; }
+        else return false;
+        body.resize(colon);
+    }
+    if (body.empty()) return false;
+    out->frame = frame;
+    out->key = std::atoi(body.c_str());
+    out->down = down;
+    out->up = up;
+    return out->key > 0 || body == "0";
+}
+
 int RunDrive(const std::string &pack, const std::string &osName, int frames,
              const std::vector<std::string> &tapSpecs,
+             const std::vector<std::string> &keySpecs,
              const std::vector<std::string> &asserts,
              const std::string &saveDir,
              const PortableOptions *portable) {
@@ -122,6 +158,15 @@ int RunDrive(const std::string &pack, const std::string &osName, int frames,
             return 1;
         }
         taps.push_back(tap);
+    }
+    std::vector<DriveKey> keys;
+    for (const std::string &spec : keySpecs) {
+        DriveKey key;
+        if (!ParseKeySpec(spec, &key)) {
+            Log(kLogError, "bad --key spec: " + spec + " (want key[@frame] or key:down/up@frame)");
+            return 1;
+        }
+        keys.push_back(key);
     }
 
     // Single assembly point: EngineContext owns packs/ini/audio/compositor/
@@ -424,6 +469,16 @@ int RunDrive(const std::string &pack, const std::string &osName, int frames,
                                   std::to_string(frame));
             }
             drain();   // click handler may enqueue (estag call etc.)
+        }
+        for (const DriveKey &key : keys) {
+            if (key.frame != frame || !lua) continue;
+            if (key.down) lua->PushKeyDown(key.key);
+            if (key.up) lua->PushKeyUp(key.key);
+            Log(kLogInfo, "drive: key " + std::to_string(key.key) +
+                              (key.down && key.up ? " press" :
+                               key.down ? " down" : " up") +
+                              " @ frame " + std::to_string(frame));
+            drain();
         }
 
 #if defined(ARTC_SDL_WINDOW)

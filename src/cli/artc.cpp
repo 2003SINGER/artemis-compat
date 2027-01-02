@@ -28,6 +28,7 @@ using namespace artc;
 namespace artc {
 int RunDrive(const std::string &pack, const std::string &osName, int frames,
              const std::vector<std::string> &tapSpecs,
+             const std::vector<std::string> &keySpecs,
              const std::vector<std::string> &asserts,
              const std::string &saveDir,
              const PortableOptions *portable = nullptr);
@@ -48,6 +49,7 @@ int Usage() {
         "  artc psb     <pack> <name>                  dump a PSB tree / E-mote info\n"
         "  artc drive   <pack> [--os android|windows] [--frames N]\n"
         "                       [--tap x,y@frame ...] [--journey title|prologue]\n"
+        "                       [--key KEY[@frame]|--keydown|--keyup ...]\n"
         "                       [--save-dir DIR]\n"
         "                       [--portable-root DIR [--platform P] [--device D]\n"
         "                        [--patch DIR ...] [--game-dir DIR]]\n"
@@ -67,13 +69,21 @@ int main(int argc, char **argv) {
     if (cmd == "drive") {
         std::string pack, os_name = "windows", journey, save_dir;
         std::string portable_root, platform, device, game_dir;
-        std::vector<std::string> taps, asserts, patch_dirs;
+        std::vector<std::string> taps, keys, asserts, patch_dirs;
+        auto with_mode = [](std::string v, const std::string &mode) {
+            const size_t at = v.rfind('@');
+            if (at == std::string::npos) return v + ":" + mode;
+            return v.substr(0, at) + ":" + mode + v.substr(at);
+        };
         int frames = 3000;
         for (int i = 2; i < argc; ++i) {
             const std::string a = argv[i];
             if (a == "--os" && i + 1 < argc) os_name = argv[++i];
             else if (a == "--frames" && i + 1 < argc) frames = std::atoi(argv[++i]);
             else if (a == "--tap" && i + 1 < argc) taps.emplace_back(argv[++i]);
+            else if (a == "--key" && i + 1 < argc) keys.emplace_back(argv[++i]);
+            else if (a == "--keydown" && i + 1 < argc) keys.emplace_back(with_mode(argv[++i], "down"));
+            else if (a == "--keyup" && i + 1 < argc) keys.emplace_back(with_mode(argv[++i], "up"));
             else if (a == "--assert" && i + 1 < argc) asserts.emplace_back(argv[++i]);
             else if (a == "--journey" && i + 1 < argc) journey = argv[++i];
             else if (a == "--save-dir" && i + 1 < argc) save_dir = argv[++i];
@@ -82,7 +92,6 @@ int main(int argc, char **argv) {
             else if (a == "--device" && i + 1 < argc) device = argv[++i];
             else if (a == "--game-dir" && i + 1 < argc) game_dir = argv[++i];
             else if (a == "--patch" && i + 1 < argc) patch_dirs.emplace_back(argv[++i]);
-            else if (a == "--key" && i + 1 < argc) ++i;
             else if (!a.empty() && a[0] != '-') pack = a;
         }
         if (!journey.empty()) {
@@ -102,10 +111,10 @@ int main(int argc, char **argv) {
             options.game_dir = game_dir;
             options.save_dir = save_dir;
             options.patch_dirs = patch_dirs;
-            return RunDrive({}, os_name, frames, taps, asserts, save_dir, &options);
+            return RunDrive({}, os_name, frames, taps, keys, asserts, save_dir, &options);
         }
         if (pack.empty()) return Usage();
-        return RunDrive(pack, os_name, frames, taps, asserts, save_dir);
+        return RunDrive(pack, os_name, frames, taps, keys, asserts, save_dir);
     }
 
     if (argc < 3) return Usage();
