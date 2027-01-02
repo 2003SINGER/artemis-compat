@@ -188,4 +188,4 @@ WSL Linux 上的组合提交 `87f0fa6` 通过 38/38 项 CTest。启动跳转与�
 - `e:convertEncoding`：保留本分支支持 CP932/UTF-8/UTF-16、非法输入返回 nil 的实现（新分支原实现仅覆盖 CP932/UTF-8）；补充空 `from` 时的 UTF-8/CP932 自动探测，以兼容新分支的回归测试。
 - HLSL：采用新分支的完整翻译器；双 UV effect 用例改为校验新翻译器的等价输出（out 变量声明、`texture2D` 采样与 `gl_FragColor` 赋值），不再依赖旧版字符串形态。
 
-合并后在 macOS 上以 `ARTC_BUILD_MAC_HOST=ON`、`ARTC_BUILD_TESTS=ON` 重建：**ctest 51/51 通过**（合并前 46 项，新增 5 项并保留全部既有测试）。新 `artemis-mac` 对 HARUKAZE、Kissrim 各做 300 帧隐藏诊断：exit 0、0 个屏幕窗口、普通 `--save-dir` 未创建，仅测试存档目录收到写入；第 300 帧隐藏截图与合并前运行时逐字节相同。正式 App 仍未替换为合并后的 `artemis-mac`。
+合并后在 macOS 上以 `ARTC_BUILD_MAC_HOST=ON`、`ARTC_BUILD_TESTS=ON` 重建：**ctest 51/51 通过**（合并前 46 项，新增 5 项并保留全部既有测试）。新 `artemis-mac` 对 HARUKAZE、Kissrim 各做 300 帧隐藏诊断：exit 0、0 个屏幕窗口、普通 `--save-dir` 未创建，仅测试存档目录收到写入；第 300 帧隐藏截图与合并前运行时逐字节相同。正式 HARUKAZE 与 Kissrim App 已于 2027-01-02 19:41 替换为合并后的 `artemis-mac` 并重签（旧运行时备份在 `games/TEMP/artemis/retired-app/*-before-feat-merge-20270102`）。
