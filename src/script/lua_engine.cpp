@@ -2402,6 +2402,7 @@ void LuaEngine::LoadSystemData() {
     LoadReadHistory();
     VariableBank next;std::vector<uint8_t> bytes;const auto path=SavePath(save_dir_,"system.dat");
     std::string error,source=path;
+    std::map<std::string,std::vector<uint32_t>> native_read_lines;
     if(ReadSaveFile(path,bytes)) {
         if(!DecodeVariableBank(bytes,false,next)) {Log(kLogError,"save: invalid system bank "+path);return;}
     } else {
@@ -2414,10 +2415,48 @@ void LuaEngine::LoadSystemData() {
         NativeGlobals globals;
         if(!DecodeNativeGlobals(bytes,globals,error)) {Log(kLogError,"save: invalid native globals: "+error);return;}
         next=std::move(globals.variables);
-        // Read-line sets are decoded but not applied until native read/skip
-        // tracking is implemented. The original BOWG remains untouched.
+        native_read_lines=std::move(globals.read_lines);
     }
     if(!ValidateBankGraphs(L_,next,error)) {Log(kLogError,"save: invalid global graph: "+error);return;}
+    // BOWG field 1 stores 0-based native node indices. Merge only after the
+    // variable graph validates, only when no compatibility history already
+    // exists, and map each node through the compiled .asb line table. Text
+    // .iet scripts and mismatched ids are skipped by ImportNative. The
+    // original saveg.dat is never modified.
+    if(!native_read_lines.empty() && packs_) {
+        const std::string compat_history=SavePath(save_dir_,"aread_compat.dat");
+        std::error_code history_ec;
+        const bool have_compat_history=!compat_history.empty() &&
+            (std::filesystem::exists(compat_history,history_ec) || history_ec);
+        if(!have_compat_history) {
+            std::map<std::string,AsbScript> parsed_cache;
+            std::set<std::string> failed_scripts;
+            ReadHistory::Resolver resolver=[&](const std::string& script,uint32_t node)->uint32_t {
+                if(failed_scripts.count(script)) return 0;
+                auto it=parsed_cache.find(script);
+                if(it==parsed_cache.end()) {
+                    std::vector<uint8_t> script_bytes;
+                    AsbScript parsed;
+                    if(!packs_->Read(script,script_bytes) || !ParseAsb(script_bytes,&parsed)) {
+                        failed_scripts.insert(script);
+                        return 0;
+                    }
+                    it=parsed_cache.emplace(script,std::move(parsed)).first;
+                }
+                if(node>=it->second.lines.size()) return 0;
+                const auto& line=it->second.lines[node];
+                if(line.is_label || line.lineno<=0) return 0;
+                return static_cast<uint32_t>(line.lineno);
+            };
+            ImportStats imported;
+            read_history_.ImportNative(native_read_lines,resolver,&imported);
+            if(imported.applied>0) read_history_dirty_=true;
+            Log(kLogInfo,"save: native read-history import applied="+std::to_string(imported.applied)+
+                " duplicates="+std::to_string(imported.duplicates)+
+                " skipped_scripts="+std::to_string(imported.skipped_scripts)+
+                " skipped_lines="+std::to_string(imported.skipped_lines));
+        }
+    }
     const bool repaired=RepairCompatibilitySaveDates(L_,next,save_dir_);
     for(auto& kv:next)vars_[kv.first]=std::move(kv.second);
     if(repaired) {Log(kLogInfo,"save: recovered empty compatibility-slot dates from file times");SaveSystemData();}

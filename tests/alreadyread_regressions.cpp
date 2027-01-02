@@ -15,10 +15,12 @@
 #include "pack/pack_manager.h"
 #include "pack/sha1.h"
 #include "render/compositor.h"
+#include "save/read_history.h"
 #include "script/asb_parser.h"
 #include "script/lua_engine.h"
 #include "util/save_storage.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -26,6 +28,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <map>
 #include <string>
 #include <vector>
 #if !defined(_WIN32)
@@ -614,6 +617,184 @@ void RunCoreTests(const fs::path &pack_path, const fs::path &root) {
     }
 }
 
+void RunNativeImportTests() {
+    // 1. Merge into empty history: resolver maps native 0-based node indices
+    //    to compat 1-based positions. Native node 0 is valid; a resolved
+    //    position of 0 and an out-of-range node are skipped; repeated
+    //    positions deduplicate.
+    {
+        artc::ReadHistory history;
+        artc::ImportStats stats;
+        const std::map<std::string, std::vector<uint32_t>> native = {
+            {"script/a.asb", {0, 1, 2, 3, 3, 4}},
+        };
+        const auto result = history.ImportNative(
+            native,
+            [](const std::string &script, uint32_t node) -> uint32_t {
+                if (script != "script/a.asb") return 0;
+                static const uint32_t positions[] = {7, 0, 9, 12};
+                return node < 4 ? positions[node] : 0;
+            },
+            &stats);
+        Check(result.applied == 3, "native import applies resolved positions");
+        Check(result.duplicates == 1, "native import deduplicates repeated positions");
+        Check(result.skipped_scripts == 0, "mapped script is not counted as skipped");
+        Check(result.skipped_lines == 2, "native import skips unresolved and out-of-range nodes");
+        Check(stats.applied == result.applied && stats.duplicates == result.duplicates &&
+                  stats.skipped_scripts == result.skipped_scripts &&
+                  stats.skipped_lines == result.skipped_lines,
+              "optional ImportStats matches the returned counts");
+        Check(history.Contains("script/a.asb", 7) && history.Contains("script/a.asb", 9) &&
+                  history.Contains("script/a.asb", 12),
+              "native node 0 maps to compat position 7 and other resolved positions are stored");
+        Check(!history.Contains("script/a.asb", 0) && !history.Contains("script/a.asb", 1) &&
+                  !history.Contains("script/a.asb", 2) && !history.Contains("script/a.asb", 3),
+              "native node indices are not stored as positions");
+        Check(history.ScriptCount() == 1, "only the normalized script key is created");
+    }
+
+    // 2. Preserve existing entries; skip text scripts, missing mappings, empty
+    //    and unsupported ids without removing anything.
+    {
+        artc::ReadHistory history;
+        Check(history.MarkRead("script/a.asb", 7), "pre-existing compiled read line");
+        Check(history.MarkRead("legacy.iet", 3), "pre-existing text read line");
+        const std::map<std::string, std::vector<uint32_t>> native = {
+            {"script/a.asb", {0, 2}},
+            {"system/first.iet", {0, 1}},
+            {"script/missing.asb", {1}},
+            {"", {0}},
+            {".asb", {0}},
+        };
+        std::vector<std::string> seen;
+        artc::ImportStats stats;
+        const auto result = history.ImportNative(
+            native,
+            [&seen](const std::string &script, uint32_t node) -> uint32_t {
+                seen.push_back(script);
+                if (script == "script/a.asb") return node == 0 ? 7u : 9u;
+                return 0;
+            },
+            &stats);
+        Check(result.applied == 1, "merge inserts only a new resolved position");
+        Check(result.duplicates == 1, "merge counts an already-present position as duplicate");
+        Check(result.skipped_scripts == 4,
+              "text, missing, empty and bare-extension sets are skipped");
+        Check(result.skipped_lines == 5, "skipped script entries are counted");
+        Check(history.Contains("script/a.asb", 7) && history.Contains("script/a.asb", 9) &&
+                  history.Contains("legacy.iet", 3),
+              "existing history is preserved and the new line is inserted");
+        Check(!history.Contains("system/first.iet", 1) && !history.Contains("system/first.iet", 2),
+              "text-script native nodes are never imported");
+        Check(std::find(seen.begin(), seen.end(), "system/first.iet") == seen.end(),
+              "resolver is not consulted for unsupported text scripts");
+        Check(history.ScriptCount() == 2, "skipped sets do not create history entries");
+    }
+
+    // 3. Normalize case/slashes for the history key; resolver receives the
+    //    original BOWG id. Re-merging the same nodes is idempotent.
+    {
+        artc::ReadHistory history;
+        std::vector<std::string> seen;
+        const std::map<std::string, std::vector<uint32_t>> native = {
+            {"./Script\\Sub\\B.ASB", {0, 1}},
+        };
+        auto resolver = [&seen](const std::string &script, uint32_t node) -> uint32_t {
+            seen.push_back(script);
+            return node + 5;  // native node 0 -> compat position 5
+        };
+        const auto first = history.ImportNative(native, resolver);
+        Check(first.applied == 2 && first.duplicates == 0 && first.skipped_scripts == 0 &&
+                  first.skipped_lines == 0,
+              "first normalized import applies both positions");
+        Check(seen.size() == 2 && seen[0] == "./Script\\Sub\\B.ASB" &&
+                  seen[1] == "./Script\\Sub\\B.ASB",
+              "resolver receives the original BOWG script id");
+        Check(history.Contains("script/sub/b.asb", 5) &&
+                  history.Contains("SCRIPT\\SUB\\B.ASB", 6) && history.ScriptCount() == 1,
+              "history key is normalized for case and slash variants");
+        const std::map<std::string, std::vector<uint32_t>> again = {
+            {"Script/Sub/B.Asb", {0, 1, 0}},
+        };
+        const auto second = history.ImportNative(
+            again, [](const std::string &, uint32_t node) -> uint32_t { return node + 5; });
+        Check(second.applied == 0 && second.duplicates == 3 && second.skipped_scripts == 0 &&
+                  second.skipped_lines == 0,
+              "re-importing the same read nodes is idempotent");
+        Check(history.ScriptCount() == 1, "idempotent import keeps one normalized script");
+    }
+
+    // 4. Absurd entry counts are bounded; entries past the cap are skipped
+    //    without clearing earlier imports.
+    {
+        artc::ReadHistory history;
+        const size_t cap = artc::ReadHistory::kMaxNativeReadEntries;
+        std::vector<uint32_t> nodes(cap + 1);
+        for (size_t i = 0; i <= cap; ++i) nodes[i] = static_cast<uint32_t>(i);
+        const std::map<std::string, std::vector<uint32_t>> native = {{"big.asb", nodes}};
+        const auto result = history.ImportNative(
+            native, [](const std::string &, uint32_t node) -> uint32_t { return node + 1; });
+        Check(result.applied == cap, "native import is bounded by the BOWG entry cap");
+        Check(result.skipped_lines == 1 && result.duplicates == 0 &&
+                  result.skipped_scripts == 0,
+              "only the entry past the cap is skipped");
+        Check(history.Contains("big.asb", 1) && history.Contains("big.asb", cap) &&
+                  !history.Contains("big.asb", cap + 1),
+              "accepted prefix is preserved and the capped entry is not marked");
+    }
+
+    // 5. Expected compiled-.asb resolver shape: native node index maps to the
+    //    AsbLine::lineno reported by CurrentDispatchSource; label nodes have
+    //    no position and are skipped.
+    {
+        std::vector<uint8_t> image = {'A', 'S', 'B', 0, 0};
+        Put32(image, 4);
+        Put32(image, 0);
+        Put32(image, 5);
+        image.insert(image.end(), {'p', 'r', 'i', 'n', 't', 0});
+        Put32(image, 7);
+        Put32(image, 0);
+        Put32(image, 1);
+        Put32(image, 4);
+        image.insert(image.end(), {'n', 'e', 'x', 't', 0});
+        Put32(image, 0);
+        Put32(image, 5);
+        image.insert(image.end(), {'p', 'r', 'i', 'n', 't', 0});
+        Put32(image, 12);
+        Put32(image, 0);
+        Put32(image, 0);
+        Put32(image, 6);
+        image.insert(image.end(), {'r', 'e', 't', 'u', 'r', 'n', 0});
+        Put32(image, 14);
+        Put32(image, 0);
+
+        artc::AsbScript parsed;
+        Check(artc::ParseAsb(image, &parsed), "synthetic compiled ASB parses");
+        Check(parsed.lines.size() == 4 && parsed.lines[1].is_label,
+              "synthetic compiled ASB keeps node order and label");
+        artc::ReadHistory history;
+        const auto result = history.ImportNative(
+            {{"script/chapter.asb", {0, 1, 2, 3}}},
+            [&parsed](const std::string &, uint32_t node) -> uint32_t {
+                if (node >= parsed.lines.size() || parsed.lines[node].is_label) return 0;
+                const int lineno = parsed.lines[node].lineno;
+                return lineno > 0 ? static_cast<uint32_t>(lineno) : 0;
+            });
+        Check(result.applied == 3 && result.skipped_lines == 1 &&
+                  result.skipped_scripts == 0,
+              "compiled ASB nodes map through AsbLine::lineno and labels are skipped");
+        Check(history.Contains("script/chapter.asb", 7) &&
+                  history.Contains("script/chapter.asb", 12) &&
+                  history.Contains("script/chapter.asb", 14),
+              "resolved compiled ASB positions are 1-based source lines");
+        Check(!history.Contains("script/chapter.asb", 0) &&
+                  !history.Contains("script/chapter.asb", 1) &&
+                  !history.Contains("script/chapter.asb", 2) &&
+                  !history.Contains("script/chapter.asb", 3),
+              "compiled ASB node indices are not stored as positions");
+    }
+}
+
 #if !defined(_WIN32)
 int RunChildVerifyRestart(const std::string &pack_path, const std::string &save_dir) {
     Session s;
@@ -670,6 +851,7 @@ int main(int argc, char **argv) {
     (void)argc;
     (void)argv;
 #endif
+    RunNativeImportTests();
     const auto root = fs::temp_directory_path() /
                       ("artc-alreadyread-" +
                        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));

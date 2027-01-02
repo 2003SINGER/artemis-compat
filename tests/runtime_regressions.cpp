@@ -5,6 +5,7 @@
 #include "script/asb_parser.h"
 #include "script/expression.h"
 #include "save/native_save.h"
+#include "save/read_history.h"
 #include "util/save_storage.h"
 #include "emote_scene_fixture.h"
 #include <zlib.h>
@@ -1220,11 +1221,29 @@ int main(int argc, char** argv) {
     scene_tga[2] = 2; scene_tga[12] = 1; scene_tga[14] = 1;
     scene_tga[16] = 32; scene_tga[17] = 0x28;
     scene_tga.append("\xff\0\0\xff", 4);
+    // Minimal compiled ASB fixture: label/tag/label/tag nodes at 0..3 with
+    // source line numbers 10 and 20 on the tag nodes.
+    std::vector<uint8_t> compiled_bytes = {'A', 'S', 'B', 0, 0};
+    auto asb_u32 = [&](uint32_t v) {
+        for (int i = 0; i < 4; ++i) compiled_bytes.push_back((v >> (8 * i)) & 0xFF);
+    };
+    auto asb_str = [&](const std::string& s) {
+        asb_u32(static_cast<uint32_t>(s.size()));
+        compiled_bytes.insert(compiled_bytes.end(), s.begin(), s.end());
+        compiled_bytes.push_back(0);
+    };
+    asb_u32(4);
+    asb_u32(1); asb_str("start");
+    asb_u32(0); asb_str("stepA"); asb_u32(10); asb_u32(0);
+    asb_u32(1); asb_str("skipme");
+    asb_u32(0); asb_str("stepB"); asb_u32(20); asb_u32(0);
+    const std::string compiled_asb(compiled_bytes.begin(), compiled_bytes.end());
     const std::map<std::string,std::string> files = {
         {"flow_main.iet", "*start\n[stepFM0]\n[call file=\"flow_sub.iet\" label=\"sub\"]\n[stepFM2]\n[return]\n"},
         {"flow_sub.iet", "*sub\n[stepFS1]\n[stepFS2]\n[return]\n"},
         {"image.tga", scene_tga},
         {"font.ttf", "synthetic font placeholder"},
+        {"compiled.asb", compiled_asb},
         {"main.iet", "*main\n[calllua function=redirect]\n[calllua function=wrong]\n[stop]\n"},
         {"next.iet", "*next\n[calllua function=right]\n"},
         {"menu.iet", "*menu\n[calllua function=right]\n[return]\n"},
@@ -2421,6 +2440,58 @@ int main(int argc, char** argv) {
             assert(e:var('t.bs2') == '2')
         )","verify restored backlog and settings"),
               "checkpoint restores completed backlog pages and writebacklog/backlog configuration");
+        std::filesystem::remove_all(slot_dir);
+    }
+    // BOWG read-node import through LoadSystemData: native 0-based node
+    // indices map through the compiled ASB line table; labels and text .iet
+    // sets are skipped, and the imported history is persisted on the next
+    // SaveSystemData.
+    {
+        const auto slot_dir = std::filesystem::temp_directory_path() /
+            ("artemis-bowg-import-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        std::filesystem::create_directories(slot_dir);
+        std::vector<uint8_t> payload;
+        auto p32 = [&](uint32_t v) {
+            for (int i = 0; i < 4; ++i) payload.push_back((v >> (8 * i)) & 0xFF);
+        };
+        auto pstr = [&](const std::string& s) {
+            p32(static_cast<uint32_t>(s.size()));
+            payload.insert(payload.end(), s.begin(), s.end());
+        };
+        p32(2);
+        pstr("compiled.asb"); p32(4); p32(0); p32(1); p32(2); p32(3);
+        pstr("legacy.iet"); p32(1); p32(0);
+        const auto globals_at = payload.size();
+        p32(1); pstr("g.from_bowg"); pstr("1");
+        const auto globals_dir = payload.size();
+        p32(1); p32(0); p32(2);
+        p32(2); p32(static_cast<uint32_t>(globals_at)); p32(1); p32(0);
+        p32(static_cast<uint32_t>(globals_dir));
+        std::vector<uint8_t> bowg = {'B', 'O', 'W', 'G', 0xeb, 3, 0, 0};
+        for (int i = 0; i < 4; ++i)
+            bowg.push_back(static_cast<uint8_t>((payload.size() >> (8 * i)) & 0xFF));
+        uLongf compressed = compressBound(payload.size());
+        std::vector<uint8_t> cbuf(compressed);
+        Check(compress2(cbuf.data(), &compressed, payload.data(), payload.size(), 6) == Z_OK,
+              "compress synthetic BOWG");
+        bowg.insert(bowg.end(), cbuf.begin(), cbuf.begin() + static_cast<std::ptrdiff_t>(compressed));
+        Check(artc::WriteSaveFile((slot_dir / "saveg.dat").string(), bowg),
+              "write synthetic BOWG");
+        artc::LuaEngine native;
+        native.SetSaveDir(slot_dir.string());
+        Check(native.Init(&fixture, ini, "android", 32, 32), "init native BOWG import engine");
+        Check(native.DoString("assert(e:var('g.from_bowg')=='1')", "native globals load"),
+              "BOWG globals still load after read-line import");
+        Check(native.SaveSystemData(), "save imported read history");
+        std::vector<uint8_t> aread;
+        Check(artc::ReadSaveFile((slot_dir / "aread_compat.dat").string(), aread),
+              "native import persists aread_compat.dat on the next system save");
+        artc::ReadHistory history;
+        Check(artc::ReadHistory::Decode(aread, history), "decode imported read history");
+        Check(history.Contains("compiled.asb", 10) && history.Contains("compiled.asb", 20) &&
+                  !history.Contains("compiled.asb", 0) && !history.Contains("compiled.asb", 1) &&
+                  !history.Contains("legacy.iet", 1),
+              "compiled ASB native nodes map to source positions; labels and IET are skipped");
         std::filesystem::remove_all(slot_dir);
     }
     Check(e3_private_pass,"Pass private nonloop fades exactly 20 frames once, without finishing globals or loops");

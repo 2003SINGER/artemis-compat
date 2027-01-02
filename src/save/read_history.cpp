@@ -38,6 +38,13 @@ uint32_t Fnv1a32(const uint8_t *data, size_t len) {
     return h;
 }
 
+bool IsCompiledAsb(const std::string &key) {
+    constexpr const char kSuffix[] = ".asb";
+    constexpr size_t kSuffixLen = sizeof(kSuffix) - 1;
+    return key.size() > kSuffixLen &&
+           key.compare(key.size() - kSuffixLen, kSuffixLen, kSuffix) == 0;
+}
+
 } // namespace
 
 std::string ReadHistory::NormalizeScriptId(const std::string &script) {
@@ -66,6 +73,73 @@ bool ReadHistory::MarkRead(const std::string &script, uint32_t pos) {
     const auto key = NormalizeScriptId(script);
     if (key.empty() || pos == 0) return false;
     return entries_[key].insert(pos).second;
+}
+
+ImportStats ReadHistory::ImportNative(
+    const std::map<std::string, std::vector<uint32_t>> &lines,
+    Resolver resolver, ImportStats *stats) {
+    ImportStats result;
+    size_t total_existing = 0;
+    for (const auto &entry : entries_) total_existing += entry.second.size();
+    size_t existing_scripts = entries_.size();
+    size_t considered = 0;
+
+    for (const auto &[script, nodes] : lines) {
+        const std::string key = NormalizeScriptId(script);
+        // Only compiled .asb scripts have a compat instruction list that is
+        // 1:1 with native nodes; text scripts can add/drop structural nodes.
+        if (key.empty() || !IsCompiledAsb(key) || !resolver) {
+            ++result.skipped_scripts;
+            result.skipped_lines += nodes.size();
+            continue;
+        }
+        if (considered >= kMaxNativeReadEntries) {
+            ++result.skipped_scripts;
+            result.skipped_lines += nodes.size();
+            continue;
+        }
+        const bool new_script = entries_.find(key) == entries_.end();
+        if (new_script && existing_scripts >= kMaxScripts) {
+            ++result.skipped_scripts;
+            result.skipped_lines += nodes.size();
+            continue;
+        }
+        auto target = entries_.find(key);
+        bool mapped_any = false;
+        for (uint32_t node : nodes) {
+            if (considered >= kMaxNativeReadEntries) {
+                ++result.skipped_lines;
+                continue;
+            }
+            ++considered;
+            // Native node index 0 is valid. A resolved position of 0 means
+            // "no compat position" (label/Lua node, missing script, ...).
+            const uint32_t pos = resolver(script, node);
+            if (pos == 0) {
+                ++result.skipped_lines;
+                continue;
+            }
+            mapped_any = true;
+            if (total_existing >= kMaxLinesTotal) {
+                ++result.skipped_lines;
+                continue;
+            }
+            if (target == entries_.end()) target = entries_.emplace(key, std::set<uint32_t>{}).first;
+            if (target->second.insert(pos).second) {
+                ++result.applied;
+                ++total_existing;
+            } else {
+                ++result.duplicates;
+            }
+        }
+        if (!mapped_any) {
+            ++result.skipped_scripts;
+        } else if (new_script && target != entries_.end()) {
+            ++existing_scripts;
+        }
+    }
+    if (stats) *stats = result;
+    return result;
 }
 
 void ReadHistory::Clear() {
