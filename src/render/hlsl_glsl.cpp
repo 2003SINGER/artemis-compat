@@ -233,7 +233,404 @@ struct EntryCode {
     std::set<std::string> used_textures;
 };
 
+struct HlslStructField {
+    std::string name;
+    std::string type;
+    std::string semantic;
+    std::string varying;
+    bool position = false;
+};
+
+struct HlslStruct {
+    std::string name;
+    std::vector<HlslStructField> fields;
+};
+
+struct RawHelper {
+    std::string header;
+    std::string body;
+};
+
+// Shared scalar/vector declaration check for top-level globals and cbuffer
+// members. Matrices and arrays are accepted only in the shapes the GLSL
+// backend can declare as uniforms.
+bool ParsePlainDeclaration(const std::string &stmt, std::string &glsl,
+                           std::string &name, std::string &array,
+                           std::string &error, const char *what) {
+    static const std::regex decl_re(
+        R"(^(float|half|fixed|int|bool|float[234](?:x[234])?|half[234]|fixed[234]|int[234]|bool[234])\s+([A-Za-z_]\w*)\s*(\[[^\]]*\])?$)");
+    std::smatch m;
+    if (!std::regex_match(stmt, m, decl_re)) {
+        error = std::string("unsupported ") + what + ": " + stmt;
+        return false;
+    }
+    glsl = GlslType(m[1].str());
+    if (glsl.empty()) {
+        error = std::string("unsupported ") + what + " type: " + m[1].str();
+        return false;
+    }
+    name = m[2].str();
+    array = m[3].str();
+    return true;
+}
+
+bool ParseStructDeclaration(const std::string &s, size_t &i,
+                            std::map<std::string, HlslStruct> &structs,
+                            std::string &error) {
+    const size_t b = s.find('{', i);
+    if (b == std::string::npos) {
+        error = "HLSL struct declaration has no body";
+        return false;
+    }
+    const std::string header = Trim(s.substr(i, b - i));
+    std::smatch hm;
+    static const std::regex header_re(R"(^struct\s+([A-Za-z_]\w*)$)");
+    if (!std::regex_match(header, hm, header_re)) {
+        error = "malformed HLSL struct declaration: " + header;
+        return false;
+    }
+    const size_t close = MatchPair(s, b, '{', '}');
+    if (close == std::string::npos) {
+        error = "unbalanced HLSL struct block";
+        return false;
+    }
+    const std::string body = s.substr(b + 1, close - b - 1);
+    HlslStruct info;
+    info.name = hm[1].str();
+    size_t start = 0;
+    for (size_t p = 0; p <= body.size(); ++p) {
+        if (p != body.size() && body[p] != ';') continue;
+        const std::string member = Trim(body.substr(start, p - start));
+        start = p + 1;
+        if (member.empty()) continue;
+        if (member.find('{') != std::string::npos ||
+            member.find('}') != std::string::npos ||
+            member.find('(') != std::string::npos) {
+            error = "unsupported HLSL struct member: " + member;
+            return false;
+        }
+        std::smatch fm;
+        static const std::regex field_re(
+            R"(^(float|half|fixed)([234])\s+([A-Za-z_]\w*)\s*:\s*(SV_POSITION|TEXCOORD\d+)$)");
+        if (!std::regex_match(member, fm, field_re)) {
+            error = "unsupported HLSL struct member: " + member;
+            return false;
+        }
+        HlslStructField field;
+        field.name = fm[3].str();
+        field.type = fm[1].str() + fm[2].str();
+        field.semantic = fm[4].str();
+        if (field.semantic == "SV_POSITION") {
+            if (field.type != "float4") {
+                error = "unsupported SV_POSITION field type: " + field.type;
+                return false;
+            }
+            field.position = true;
+        } else if (field.semantic == "TEXCOORD0" || field.semantic == "TEXCOORD1") {
+            if (field.type != "float2") {
+                error = "unsupported " + field.semantic + " field type: " + field.type;
+                return false;
+            }
+            field.varying = field.semantic == "TEXCOORD0" ? "resultCoord0"
+                                                            : "resultCoord1";
+        } else {
+            error = "unsupported HLSL struct semantic: " + field.semantic;
+            return false;
+        }
+        for (const auto &existing : info.fields) {
+            if (existing.name == field.name) {
+                error = "duplicate HLSL struct field: " + field.name;
+                return false;
+            }
+        }
+        info.fields.push_back(field);
+    }
+    if (info.fields.empty()) {
+        error = "HLSL struct has no supported fields: " + info.name;
+        return false;
+    }
+    if (structs.count(info.name)) {
+        error = "duplicate HLSL struct declaration: " + info.name;
+        return false;
+    }
+    structs[info.name] = info;
+    i = close + 1;
+    while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i]))) ++i;
+    if (i < s.size() && s[i] == ';') ++i;
+    return true;
+}
+
+bool ParseCbufferDeclaration(const std::string &s, size_t &i,
+                             std::vector<std::string> &uniform_lines,
+                             std::set<std::string> &declared_names,
+                             std::string &error) {
+    const size_t b = s.find('{', i);
+    const size_t semi = s.find(';', i);
+    if (b == std::string::npos) {
+        error = "cbuffer block has no body";
+        return false;
+    }
+    if (semi != std::string::npos && semi < b) {
+        error = "malformed cbuffer declaration";
+        return false;
+    }
+    const std::string header = Trim(s.substr(i, b - i));
+    static const std::regex header_re(
+        R"(^cbuffer\s+[A-Za-z_]\w*(?:\s*:\s*register\s*\(\s*b\d+\s*(?:,\s*space\d+\s*)?\))?$)");
+    if (!std::regex_match(header, header_re)) {
+        error = "malformed cbuffer declaration: " + header;
+        return false;
+    }
+    const size_t close = MatchPair(s, b, '{', '}');
+    if (close == std::string::npos) {
+        error = "unbalanced cbuffer block";
+        return false;
+    }
+    const std::string body = s.substr(b + 1, close - b - 1);
+    size_t start = 0;
+    for (size_t p = 0; p <= body.size(); ++p) {
+        if (p != body.size() && body[p] != ';') continue;
+        const std::string member = Trim(body.substr(start, p - start));
+        start = p + 1;
+        if (member.empty()) continue;
+        if (member.find('{') != std::string::npos ||
+            member.find('}') != std::string::npos ||
+            member.find('(') != std::string::npos) {
+            error = "unsupported cbuffer member: " + member;
+            return false;
+        }
+        std::string glsl, name, array;
+        if (!ParsePlainDeclaration(member, glsl, name, array, error, "cbuffer member"))
+            return false;
+        if (!declared_names.insert(name).second) {
+            error = "duplicate uniform name: " + name;
+            return false;
+        }
+        uniform_lines.push_back("uniform " + glsl + " " + name + array + ";");
+    }
+    i = close + 1;
+    while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i]))) ++i;
+    if (i < s.size() && s[i] == ';') ++i;
+    return true;
+}
+
+// DX11 `texture.Sample(sampler, uv)` -> `texture2D(texture, uv)`. The receiver
+// must be a declared Texture2D and the first argument a declared SamplerState;
+// each texture must be used solely as the first argument of texture2D().
+bool RewriteSamples(const std::string &src,
+                    const std::set<std::string> &textures,
+                    const std::set<std::string> &samplers, std::string &out,
+                    std::string &error) {
+    out.clear();
+    size_t pos = 0;
+    while (pos < src.size()) {
+        const size_t dot = src.find('.', pos);
+        if (dot == std::string::npos) {
+            out += src.substr(pos);
+            break;
+        }
+        size_t rs = dot;
+        while (rs > pos && std::isspace(static_cast<unsigned char>(src[rs - 1]))) --rs;
+        const size_t re = rs;
+        while (rs > pos && IdentChar(src[rs - 1])) --rs;
+        const std::string recv = src.substr(rs, re - rs);
+        size_t m = dot + 1;
+        while (m < src.size() && std::isspace(static_cast<unsigned char>(src[m]))) ++m;
+        size_t me = m;
+        while (me < src.size() && IdentChar(src[me])) ++me;
+        const std::string method = src.substr(m, me - m);
+        if (method == "Sample") {
+            if (recv.empty() || !textures.count(recv)) {
+                error = "Sample() receiver is not a declared Texture2D: " +
+                        (recv.empty() ? std::string("?") : recv);
+                return false;
+            }
+            size_t lp = me;
+            while (lp < src.size() && std::isspace(static_cast<unsigned char>(src[lp]))) ++lp;
+            if (lp >= src.size() || src[lp] != '(') {
+                error = "malformed Sample() call on " + recv;
+                return false;
+            }
+            const size_t rp = MatchPair(src, lp, '(', ')');
+            if (rp == std::string::npos) {
+                error = "unbalanced Sample() call on " + recv;
+                return false;
+            }
+            const auto args = SplitParams(src.substr(lp + 1, rp - lp - 1));
+            if (args.size() != 2) {
+                error = "Sample() expects a sampler and a coordinate";
+                return false;
+            }
+            const std::string samplerName = Trim(args[0]);
+            if (!samplers.count(samplerName)) {
+                error = "Sample() uses an undeclared SamplerState: " + samplerName;
+                return false;
+            }
+            out += src.substr(pos, rs - pos);
+            out += "texture2D(" + recv + ", " + args[1] + ")";
+            pos = rp + 1;
+            continue;
+        }
+        if (!recv.empty() && textures.count(recv)) {
+            error = "unsupported DX11 texture method: " +
+                    (method.empty() ? std::string("?") : method);
+            return false;
+        }
+        out += src.substr(pos, dot + 1 - pos);
+        pos = dot + 1;
+    }
+    return true;
+}
+
+// Replace `entryInstance.field` with the engine varying for TEXCOORD0/1.
+// Using the SV_POSITION field, passing the struct as a value or writing to an
+// input field is rejected instead of yielding invalid GLSL.
+bool RewriteStructAccesses(const std::string &body, const std::string &instance,
+                           const HlslStruct &info, std::string &out,
+                           std::string &error) {
+    out.clear();
+    if (instance.empty()) {
+        out = body;
+        return true;
+    }
+    const size_t n = body.size();
+    size_t pos = 0;
+    while (pos < n) {
+        size_t at = body.find(instance, pos);
+        while (at != std::string::npos &&
+               ((at > 0 && IdentChar(body[at - 1])) ||
+                (at + instance.size() < n && IdentChar(body[at + instance.size()])))) {
+            at = body.find(instance, at + 1);
+        }
+        if (at == std::string::npos) {
+            out += body.substr(pos);
+            break;
+        }
+        out += body.substr(pos, at - pos);
+        size_t i = at + instance.size();
+        while (i < n && std::isspace(static_cast<unsigned char>(body[i]))) ++i;
+        if (i >= n || body[i] != '.') {
+            error = "entry uses struct parameter '" + instance + "' as a value";
+            return false;
+        }
+        ++i;
+        while (i < n && std::isspace(static_cast<unsigned char>(body[i]))) ++i;
+        const size_t fs = i;
+        while (i < n && IdentChar(body[i])) ++i;
+        const std::string field = body.substr(fs, i - fs);
+        const HlslStructField *found = nullptr;
+        for (const auto &f : info.fields) {
+            if (f.name == field) { found = &f; break; }
+        }
+        if (!found) {
+            error = "unknown field '" + field + "' on struct " + info.name;
+            return false;
+        }
+        if (found->position || found->varying.empty()) {
+            error = "SV_POSITION field '" + field + "' cannot be used by the fragment entry";
+            return false;
+        }
+        size_t k = i;
+        while (k < n && std::isspace(static_cast<unsigned char>(body[k]))) ++k;
+        bool assignment = false;
+        if (k < n) {
+            if (body[k] == '=' && (k + 1 >= n || body[k + 1] != '=')) assignment = true;
+            if ((body[k] == '+' || body[k] == '-' || body[k] == '*' || body[k] == '/' ||
+                 body[k] == '%' || body[k] == '&' || body[k] == '|' || body[k] == '^') &&
+                k + 1 < n && body[k + 1] == '=') assignment = true;
+            if (body[k] == '+' && k + 1 < n && body[k + 1] == '+') assignment = true;
+            if (body[k] == '-' && k + 1 < n && body[k + 1] == '-') assignment = true;
+        }
+        if (!assignment) {
+            size_t b = at;
+            while (b > 0 && std::isspace(static_cast<unsigned char>(body[b - 1]))) --b;
+            if (b >= 2 && ((body[b - 1] == '+' && body[b - 2] == '+') ||
+                           (body[b - 1] == '-' && body[b - 2] == '-')))
+                assignment = true;
+        }
+        if (assignment) {
+            error = "entry writes to input field '" + field + "'";
+            return false;
+        }
+        out += found->varying;
+        pos = i;
+    }
+    return true;
+}
+
+// Rewrite the entry's `return <expr>;` into `gl_FragColor = <expr>;`. Helper
+// functions keep their own returns because only the entry body is passed here.
+bool RewriteEntryReturns(const std::string &body, std::string &out,
+                         std::string &error) {
+    out.clear();
+    const size_t n = body.size();
+    size_t pos = 0;
+    int returns = 0;
+    while (pos < n) {
+        size_t at = body.find("return", pos);
+        while (at != std::string::npos &&
+               ((at > 0 && IdentChar(body[at - 1])) ||
+                (at + 6 < n && IdentChar(body[at + 6])))) {
+            at = body.find("return", at + 1);
+        }
+        if (at == std::string::npos) {
+            out += body.substr(pos);
+            break;
+        }
+        out += body.substr(pos, at - pos);
+        size_t i = at + 6;
+        while (i < n && std::isspace(static_cast<unsigned char>(body[i]))) ++i;
+        if (i >= n) {
+            error = "entry return statement is unterminated";
+            return false;
+        }
+        if (body[i] == ';') {
+            error = "return-style ps entry has a bare return without a value";
+            return false;
+        }
+        int paren = 0, bracket = 0, brace = 0;
+        size_t j = i;
+        for (; j < n; ++j) {
+            const char c = body[j];
+            if (c == '(') ++paren;
+            else if (c == ')') { if (paren > 0) --paren; }
+            else if (c == '[') ++bracket;
+            else if (c == ']') { if (bracket > 0) --bracket; }
+            else if (c == '{') ++brace;
+            else if (c == '}') {
+                if (brace == 0) {
+                    error = "entry return statement is missing ';'";
+                    return false;
+                }
+                --brace;
+            } else if (c == ';' && paren == 0 && bracket == 0 && brace == 0) {
+                break;
+            }
+        }
+        if (j >= n) {
+            error = "entry return statement is missing ';'";
+            return false;
+        }
+        const std::string expr = Trim(body.substr(i, j - i));
+        if (expr.empty()) {
+            error = "entry return has no value";
+            return false;
+        }
+        out += "gl_FragColor = " + expr;
+        ++returns;
+        pos = j;
+    }
+    if (returns == 0) {
+        error = "return-style ps entry has no return statement";
+        return false;
+    }
+    return true;
+}
+
 bool BuildEntry(const Entry &entry, const std::map<std::string, std::string> &aliases,
+                const std::map<std::string, HlslStruct> &structs,
+                const std::set<std::string> &dx11_textures,
+                const std::set<std::string> &dx11_samplers, bool dx11,
                 EntryCode &result, std::string &error) {
     const std::string ret = Trim(entry.return_type);
     const bool is_void = StartsWithWord(ret, 0, "void");
@@ -246,6 +643,8 @@ bool BuildEntry(const Entry &entry, const std::map<std::string, std::string> &al
     struct Input { std::string name, semantic; };
     std::vector<Input> inputs;
     std::string outVar;
+    std::string structInstance;
+    const HlslStruct *structInfo = nullptr;
     for (const auto &p : SplitParams(entry.params)) {
         if (p.empty()) continue;
         std::string decl = p;
@@ -273,6 +672,18 @@ bool BuildEntry(const Entry &entry, const std::map<std::string, std::string> &al
         }
         const std::string hlslType = Trim(decl.substr(0, nameStart));
         const std::string glslType = GlslType(hlslType);
+        if (!is_out && dx11) {
+            const auto sit = structs.find(hlslType);
+            if (sit != structs.end()) {
+                if (!structInstance.empty()) {
+                    error = "entry has more than one struct parameter";
+                    return false;
+                }
+                structInstance = name;
+                structInfo = &sit->second;
+                continue;
+            }
+        }
         if (is_out) {
             if (glslType != "vec4") {
                 error = "unsupported out parameter type: " + hlslType;
@@ -284,11 +695,21 @@ bool BuildEntry(const Entry &entry, const std::map<std::string, std::string> &al
             }
             outVar = name;
         } else if (glslType == "vec2") {
+            if (dx11 && semantic.find("TEXCOORD0") == std::string::npos &&
+                semantic.find("TEXCOORD1") == std::string::npos) {
+                error = "unsupported DX11 entry parameter semantic: " +
+                        (semantic.empty() ? std::string("(none)") : semantic);
+                return false;
+            }
             inputs.push_back({name, semantic});
         } else {
             error = "unsupported ps parameter: " + p;
             return false;
         }
+    }
+    if (!structInstance.empty() && !inputs.empty()) {
+        error = "entry mixes a struct parameter with direct parameters";
+        return false;
     }
     if (inputs.size() > 2) {
         error = "ps entry has more than two UV inputs";
@@ -298,21 +719,21 @@ bool BuildEntry(const Entry &entry, const std::map<std::string, std::string> &al
         error = "void ps entry has no out COLOR0 parameter";
         return false;
     }
-    if (!is_void && entry.body.find("return") == std::string::npos) {
-        error = "return-style ps entry has no return statement";
-        return false;
-    }
     const bool multi = inputs.size() > 1;
     std::string code = "void main() {\n";
     for (size_t i = 0; i < inputs.size(); ++i) {
         std::string varying;
-        if (!multi) {
+        const bool has0 = inputs[i].semantic.find("TEXCOORD0") != std::string::npos;
+        const bool has1 = inputs[i].semantic.find("TEXCOORD1") != std::string::npos;
+        if (dx11) {
+            varying = has0 ? "resultCoord0" : "resultCoord1";
+        } else if (!multi) {
             // Vertex shader sets both varyings to the quad UV; old single-UV
             // shaders were historically bound to resultCoord1.
             varying = "resultCoord1";
-        } else if (inputs[i].semantic.find("TEXCOORD1") != std::string::npos) {
+        } else if (has1) {
             varying = "resultCoord1";
-        } else if (inputs[i].semantic.find("TEXCOORD0") != std::string::npos) {
+        } else if (has0) {
             varying = "resultCoord0";
         } else {
             varying = i == 0 ? "resultCoord0" : "resultCoord1";
@@ -320,10 +741,25 @@ bool BuildEntry(const Entry &entry, const std::map<std::string, std::string> &al
         code += "    vec2 " + inputs[i].name + " = " + varying + ";\n";
     }
     if (!outVar.empty()) code += "    vec4 " + outVar + ";\n";
-    std::string body = TranslateCode(entry.body, aliases);
+    std::string body = entry.body;
+    if (!structInstance.empty() && structInfo) {
+        std::string mapped;
+        if (!RewriteStructAccesses(body, structInstance, *structInfo, mapped, error))
+            return false;
+        body = mapped;
+    }
+    if (dx11) {
+        std::string rewritten;
+        if (!RewriteSamples(body, dx11_textures, dx11_samplers, rewritten, error))
+            return false;
+        body = rewritten;
+    }
+    body = TranslateCode(body, aliases);
     if (!is_void) {
         // Rewrite only the entry's returns, never helper functions.
-        body = std::regex_replace(body, std::regex(R"(\breturn\b)"), "gl_FragColor =");
+        std::string rewritten;
+        if (!RewriteEntryReturns(body, rewritten, error)) return false;
+        body = rewritten;
     }
     code += body;
     code += "\n";
@@ -337,20 +773,30 @@ bool BuildEntry(const Entry &entry, const std::map<std::string, std::string> &al
     return true;
 }
 
-bool ValidateGlsl(const std::string &glsl, std::string &error) {
+bool ValidateGlsl(const std::string &glsl,
+                  const std::set<std::string> &struct_names,
+                  const std::set<std::string> &dx11_samplers,
+                  const std::set<std::string> &dx11_textures,
+                  std::string &error) {
     struct Bad { const char *pattern; const char *why; };
     static const Bad bad[] = {
         {R"(\bsampler_state\b)", "sampler_state"},
         {R"(\btechnique\b)", "technique block"},
-        {R"(\btex2D\b)", "tex2D"},
+        {R"(\b(?:tex2D|tex2Dlod|tex2Dbias|texCUBE|tex3D|tex1D)\w*\b)", "HLSL texture function"},
+        {R"(\bmul\s*\()", "mul()"},
         {R"(\bregister\s*\()", "register(...)"},
-        {R"(\b(?:Texture2D|SamplerState|cbuffer|SV_TARGET)\b)", "DX11 HLSL construct"},
+        {R"(\b(?:Texture2D|Texture3D|TextureCube|Texture1D|SamplerState|SamplerComparisonState|cbuffer|tbuffer|StructuredBuffer|ByteAddressBuffer|RWTexture\w*)\b)", "DX11 HLSL construct"},
+        {R"(\bSV_[A-Za-z_]\w*\b)", "HLSL system-value semantic"},
         {R"(:\s*(?:TEXCOORD|COLOR|POSITION)\d*\b)", "HLSL semantic"},
+        {R"(\.\s*texCoord[01]\b)", "HLSL struct coordinate access"},
+        {R"(\.\s*Sample\w*\s*\()", "DX11 Sample() method"},
         {R"(\b(?:half|fixed)[234]?\b)", "HLSL scalar type"},
         {R"(\bfloat[234](?:x[234])?\b)", "HLSL vector type"},
         {R"(\bsampler\s+[A-Za-z_]\w*)", "HLSL sampler declaration"},
         {R"(\bvoid\s+vs\s*\()", "vertex shader entry"},
         {R"(\bout\s+(?:vec|float|half|fixed|int|bool)\w*\b)", "out parameter"},
+        {R"(#\s*(?:include|define|undef|pragma)\b)", "preprocessor directive"},
+        {R"(\bstruct\b)", "struct declaration"},
     };
     for (const auto &b : bad) {
         if (std::regex_search(glsl, std::regex(b.pattern))) {
@@ -379,18 +825,61 @@ bool ValidateGlsl(const std::string &glsl, std::string &error) {
         error = "translated shader has no void main() entry";
         return false;
     }
+    if (glsl.find("gl_FragColor") == std::string::npos) {
+        error = "translated shader never writes gl_FragColor";
+        return false;
+    }
+    for (const auto &name : struct_names) {
+        if (std::regex_search(glsl, std::regex("\\b" + name + "\\b"))) {
+            error = "HLSL struct type remains after translation: " + name;
+            return false;
+        }
+    }
+    for (const auto &name : dx11_samplers) {
+        if (std::regex_search(glsl, std::regex("\\b" + name + "\\b"))) {
+            error = "DX11 SamplerState is used outside Sample(): " + name;
+            return false;
+        }
+    }
+    for (const auto &name : dx11_textures) {
+        const std::regex re("\\b" + name + "\\b");
+        for (std::sregex_iterator it(glsl.begin(), glsl.end(), re), end;
+             it != end; ++it) {
+            size_t k = static_cast<size_t>(it->position());
+            size_t t = k;
+            while (t > 0 && std::isspace(static_cast<unsigned char>(glsl[t - 1]))) --t;
+            size_t e = t;
+            bool call = false;
+            if (t > 0 && glsl[t - 1] == '(') {
+                e = t - 1;
+                call = true;
+            }
+            while (e > 0 && std::isspace(static_cast<unsigned char>(glsl[e - 1]))) --e;
+            size_t b = e;
+            while (b > 0 && IdentChar(glsl[b - 1])) --b;
+            const std::string prev = glsl.substr(b, e - b);
+            if ((call && prev != "texture2D") ||
+                (!call && prev != "sampler2D")) {
+                error = "DX11 texture is used outside Sample(): " + name;
+                return false;
+            }
+        }
+    }
     return true;
 }
 
 bool TranslateParsed(const std::string &source, HlslKind kind, std::string &out,
                      std::string &error) {
     std::string s = StripComments(source);
-    std::map<std::string, std::string> aliases = {
-        {"samplerFore", "textureFore"},
-        {"samplerBack", "textureBack"},
-        {"samplerMask", "textureMask"},
-        {"samplerUser", "textureUser"},
-    };
+    std::map<std::string, std::string> aliases;
+    if (kind != HlslKind::Dx11) {
+        aliases = {
+            {"samplerFore", "textureFore"},
+            {"samplerBack", "textureBack"},
+            {"samplerMask", "textureMask"},
+            {"samplerUser", "textureUser"},
+        };
+    }
     if (kind == HlslKind::RegisterFx) {
         // `sampler2D name : register(sN);` -> `uniform sampler2D name;`
         s = std::regex_replace(
@@ -400,9 +889,12 @@ bool TranslateParsed(const std::string &source, HlslKind kind, std::string &out,
     }
 
     std::vector<std::string> uniform_lines, const_lines, helpers;
+    std::vector<RawHelper> raw_helpers;
     std::set<std::string> declared_names;
     std::set<std::string> declared_samplers;
     std::set<std::string> legacy_textures;
+    std::set<std::string> dx11_textures, dx11_samplers;
+    std::map<std::string, HlslStruct> structs;
     Entry entry;
     size_t i = 0;
     const size_t n = s.size();
@@ -410,6 +902,72 @@ bool TranslateParsed(const std::string &source, HlslKind kind, std::string &out,
         while (i < n && std::isspace(static_cast<unsigned char>(s[i]))) ++i;
         if (i >= n) break;
         if (s[i] == ';') { ++i; continue; }
+
+        if (kind == HlslKind::Dx11) {
+            if (StartsWithWord(s, i, "cbuffer")) {
+                if (!ParseCbufferDeclaration(s, i, uniform_lines, declared_names, error))
+                    return false;
+                continue;
+            }
+            if (StartsWithWord(s, i, "SamplerState")) {
+                const size_t semi = s.find(';', i);
+                const size_t b = s.find('{', i);
+                if (semi == std::string::npos ||
+                    (b != std::string::npos && b < semi)) {
+                    error = "malformed SamplerState declaration";
+                    return false;
+                }
+                const std::string stmt = Trim(s.substr(i, semi - i));
+                static const std::regex sampler_re(
+                    R"(^SamplerState\s+([A-Za-z_]\w*)(?:\s*:\s*register\s*\(\s*s\d+\s*(?:,\s*space\d+\s*)?\))?$)");
+                std::smatch m;
+                if (!std::regex_match(stmt, m, sampler_re)) {
+                    error = "malformed SamplerState declaration: " + stmt;
+                    return false;
+                }
+                const std::string name = m[1].str();
+                if (!dx11_samplers.insert(name).second || declared_names.count(name)) {
+                    error = "duplicate DX11 sampler name: " + name;
+                    return false;
+                }
+                // Sampler states are consumed by Sample() rewriting; ESSL 1.00
+                // selects filtering from texture parameters, so no uniform is
+                // emitted for the state object itself.
+                i = semi + 1;
+                continue;
+            }
+            if (StartsWithWord(s, i, "Texture2D")) {
+                const size_t semi = s.find(';', i);
+                const size_t b = s.find('{', i);
+                if (semi == std::string::npos ||
+                    (b != std::string::npos && b < semi)) {
+                    error = "malformed Texture2D declaration";
+                    return false;
+                }
+                const std::string stmt = Trim(s.substr(i, semi - i));
+                static const std::regex texture_re(
+                    R"(^Texture2D\s+([A-Za-z_]\w*)(?:\s*:\s*register\s*\(\s*t\d+\s*(?:,\s*space\d+\s*)?\))?$)");
+                std::smatch m;
+                if (!std::regex_match(stmt, m, texture_re)) {
+                    error = "malformed Texture2D declaration: " + stmt;
+                    return false;
+                }
+                const std::string name = m[1].str();
+                if (!dx11_textures.insert(name).second || dx11_samplers.count(name) ||
+                    !declared_names.insert(name).second) {
+                    error = "duplicate DX11 texture name: " + name;
+                    return false;
+                }
+                uniform_lines.push_back("uniform sampler2D " + name + ";");
+                declared_samplers.insert(name);
+                i = semi + 1;
+                continue;
+            }
+            if (StartsWithWord(s, i, "struct")) {
+                if (!ParseStructDeclaration(s, i, structs, error)) return false;
+                continue;
+            }
+        }
 
         // `sampler name = sampler_state { texture = <textureName>; ... };`
         if (StartsWithWord(s, i, "sampler")) {
@@ -518,20 +1076,14 @@ bool TranslateParsed(const std::string &source, HlslKind kind, std::string &out,
                 if (std::regex_search(line, m, cname_re)) declared_names.insert(m[1].str());
                 continue;
             }
-            std::smatch m;
-            static const std::regex global_re(
-                R"(^(float|half|fixed|int|bool|float[234](?:x[234])?|half[234]|fixed[234]|int[234]|bool[234])\s+([A-Za-z_]\w*)\s*(\[[^\]]*\])?$)");
-            if (!std::regex_match(stmt, m, global_re)) {
-                error = "unsupported top-level declaration: " + stmt;
+            std::string glsl, name, array;
+            if (!ParsePlainDeclaration(stmt, glsl, name, array, error,
+                                       "top-level declaration"))
+                return false;
+            if (kind == HlslKind::Dx11 && declared_names.count(name)) {
+                error = "duplicate uniform name: " + name;
                 return false;
             }
-            const std::string glsl = GlslType(m[1].str());
-            if (glsl.empty()) {
-                error = "unsupported global type: " + m[1].str();
-                return false;
-            }
-            const std::string name = m[2].str();
-            const std::string array = m[3].str();
             uniform_lines.push_back("uniform " + glsl + " " + name + array + ";");
             declared_names.insert(name);
             continue;
@@ -560,7 +1112,7 @@ bool TranslateParsed(const std::string &source, HlslKind kind, std::string &out,
             error = "unbalanced parameter list in " + fname;
             return false;
         }
-        if (fname == "ps") {
+        if (fname == "ps" || (kind == HlslKind::Dx11 && fname == "main")) {
             if (entry.found) {
                 error = "multiple ps entry points";
                 return false;
@@ -572,18 +1124,34 @@ bool TranslateParsed(const std::string &source, HlslKind kind, std::string &out,
         } else if (fname == "vs") {
             // The engine supplies its own vertex shader; drop the D3D9 wrapper.
         } else {
-            const std::string helperHeader = TranslateCode(header.substr(0, rp + 1), aliases);
-            helpers.push_back(helperHeader + " {" + TranslateCode(body, aliases) + "}\n");
+            raw_helpers.push_back({header.substr(0, rp + 1), body});
         }
         i = close + 1;
     }
 
     if (!entry.found) {
-        error = "no ps entry point found";
+        error = kind == HlslKind::Dx11 ? "no ps/main entry point found"
+                                       : "no ps entry point found";
         return false;
     }
+    // Function bodies are translated after the whole translation unit has
+    // been scanned so DX11 Sample() calls can see every Texture2D/SamplerState
+    // declaration regardless of declaration order.
+    for (const auto &raw : raw_helpers) {
+        std::string helperBody = raw.body;
+        if (kind == HlslKind::Dx11) {
+            std::string rewritten;
+            if (!RewriteSamples(helperBody, dx11_textures, dx11_samplers, rewritten, error))
+                return false;
+            helperBody = rewritten;
+        }
+        const std::string helperHeader = TranslateCode(raw.header, aliases);
+        helpers.push_back(helperHeader + " {" + TranslateCode(helperBody, aliases) + "}\n");
+    }
     EntryCode ec;
-    if (!BuildEntry(entry, aliases, ec, error)) return false;
+    if (!BuildEntry(entry, aliases, structs, dx11_textures, dx11_samplers,
+                    kind == HlslKind::Dx11, ec, error))
+        return false;
 
     std::set<std::string> used = ec.used_textures;
     for (const auto &h : helpers) {
@@ -630,7 +1198,10 @@ bool TranslateParsed(const std::string &source, HlslKind kind, std::string &out,
     for (const auto &c : const_lines) result += c + "\n";
     for (const auto &h : helpers) result += h;
     result += ec.code;
-    if (!ValidateGlsl(result, error)) return false;
+    std::set<std::string> struct_names;
+    for (const auto &s : structs) struct_names.insert(s.first);
+    if (!ValidateGlsl(result, struct_names, dx11_samplers, dx11_textures, error))
+        return false;
     out = std::move(result);
     return true;
 }
@@ -639,8 +1210,8 @@ bool TranslateParsed(const std::string &source, HlslKind kind, std::string &out,
 
 HlslKind ClassifyHlsl(const std::string &source) {
     const std::string s = StripComments(source);
-    if (std::regex_search(s, std::regex(R"(\b(?:Texture2D|SamplerState|cbuffer|SV_TARGET)\b)")) ||
-        s.find(".Sample(") != std::string::npos)
+    if (std::regex_search(s, std::regex(R"(\b(?:Texture2D|Texture3D|TextureCube|Texture1D|SamplerState|SamplerComparisonState|cbuffer|tbuffer|StructuredBuffer|ByteAddressBuffer|RWTexture\w*|SV_[A-Za-z_]\w*)\b)")) ||
+        std::regex_search(s, std::regex(R"(\.\s*Sample\w*\s*\()")))
         return HlslKind::Dx11;
     if (s.find("sampler_state") != std::string::npos ||
         std::regex_search(s, std::regex(R"(\btechnique\b)")) ||
@@ -663,11 +1234,6 @@ bool TranslateHlslToGlsl(const std::string &source, std::string &out,
     const HlslKind kind = ClassifyHlsl(source);
     if (kind == HlslKind::None) {
         error = "source is not a recognized HLSL shader";
-        return false;
-    }
-    if (kind == HlslKind::Dx11) {
-        error = "DX11 HLSL (Texture2D/SamplerState/cbuffer) is not supported; "
-                "legacy D3D9 FX or register-style shaders are expected";
         return false;
     }
     out.clear();

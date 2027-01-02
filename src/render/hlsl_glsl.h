@@ -6,12 +6,19 @@
 //     `technique` block;
 //   * older register-style: `sampler2D name : register(sN)` plus a
 //     `float4 ps(...) : COLOR0` entry.
+//   * DX11 HLSL: `struct SVertexShaderResult`, flattened `cbuffer` blocks,
+//     `Texture2D`/`SamplerState` declarations with `register(tN/sN)`,
+//     `texture.Sample(sampler, uv)` and a `float4 main(...) : SV_TARGET`
+//     return-style entry.
 // The compat engine's GLES2 shader backend consumes GLSL, so this adapter
 // normalizes those shapes to a self-contained ESSL 1.00 fragment shader.
 //
 // Translation is strict: unknown constructs return an error before anything
-// reaches the GL driver. DX11 HLSL (`Texture2D`/`SamplerState`/`cbuffer`) is
-// classified but rejected with an explicit diagnostic.
+// reaches the GL driver. DX11 support covers the structurally common corpus
+// shape (flattened constant buffers, 2D textures sampled through a declared
+// SamplerState, the two engine UV fields, helper functions and scalar/vector
+// returns); sample levels, comparison samplers, other resource types and
+// declarations outside that shape are rejected with a diagnostic.
 #pragma once
 #include <string>
 
