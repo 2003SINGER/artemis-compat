@@ -145,10 +145,12 @@ They are written from Linux/cross-compile review, not from a macOS run.
 
 ### Final test infrastructure and X55 BGM audit (`1ec75b3`, `65544af`)
 
-These follow-ups are Linux/X55 test and documentation work. **macOS impact:
-none** — the macOS runtime/build rules, CGL/ANGLE/Apple-audio notes above, and
-the default Mac headless target count (43) are unchanged. Real macOS
-validation still remains pending for the operator.
+These follow-ups combine Linux/WSL x86-64 GLES test infrastructure with the
+X55 ART-05 real-play/BGM audit. The test-matrix counts below were measured on
+Linux/WSL x86-64, not on the X55 device. **macOS impact: none** — the macOS
+runtime/build rules, CGL/ANGLE/Apple-audio notes above, and the default Mac
+headless target count (43) are unchanged. Real macOS validation still remains
+pending for the operator.
 
 - **`1ec75b3` (test-only):** desktop GLES test builds now use a test-only
   `artemis_core_test_headless` (host renderer/audio mock, `ARTC_HEADLESS=1`)
@@ -159,10 +161,11 @@ validation still remains pending for the operator.
   `session_pause_regressions` is built in GLES runs. This fixes the five former
   GLES failures (mock text homing in `runtime_regressions`; missing EGL
   contexts in `compositor_index_regressions` and the three `emote_*` suites).
-  Verified on Linux/X55: headless 43/43 (NULL audio), headless + SDL 44/44,
+  Verified on Linux/WSL x86-64: headless 43/43 (NULL audio), headless + SDL 44/44,
   GLES + NULL 45/45, GLES + SDL 46/46. These are not macOS CGL/GLES runs.
-- **`65544af` (docs):** records the X55 ART-05 BGM audit and the full GLES test
-  environment. The audit found all 13 BGM entries in `root.pfs.001`; all 5
+- **`65544af` (docs):** records the X55 ART-05 BGM audit and the full
+  Linux/WSL x86-64 GLES test environment. The audit found all 13 BGM entries
+  in `root.pfs.001`; all 5
   requested BGM tracks resolved there with 0 audio warnings, while a base-only
   layout hid 6 audio files. This is an X55 TEST deployment/layout finding, not
   a product-code change; it does not alter the Mac candidates or the pending
