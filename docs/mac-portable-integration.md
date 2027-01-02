@@ -102,6 +102,47 @@ Verify title, story advance, save, restart/load, exit, and that `Game/`
 contains no new files. Check the layers/save log lines and, for a sample
 resource, the `ARTC_RESOURCE_TRACE=1` source.
 
+### Test matrix and platform limits
+
+These are the expected counts and known gaps for a macOS validation run.
+They are written from Linux/cross-compile review, not from a macOS run.
+
+- **Default standalone build:** graphics `AUTO` resolves to `HEADLESS` and
+  audio `AUTO` resolves to `NULL` on macOS desktop. Expect 43 CTest targets
+  on a clean tree; a Homebrew `ffmpeg` CLI adds
+  `video_decoder_regressions` (+1), and an explicit
+  `-DARTC_AUDIO_BACKEND=APPLE` adds `apple_audio_regressions` (+1).
+  `ctest -N` is authoritative.
+- **Case-insensitive APFS:** `host_vfs_regressions` detects the test volume.
+  On a case-insensitive volume it gates only the index-only stale-window
+  assertion; all case-spelling assertions should pass because `LookupFs`
+  now resolves the indexed spelling when `fs::equivalent` confirms it is the
+  same object. Verified on ext4 (43/43) and on an NTFS mount used as an
+  APFS proxy (only the two permission assertions fail, which require a
+  non-root Unix permission model). Real APFS remains for the operator to run.
+- **Mac dev host:** `ARTC_BUILD_MAC_HOST` defaults to `ON` for a Darwin
+  standalone build and builds `artemis-mac`, a dev Cocoa/OpenGL host that
+  still opens a pack directly instead of calling `OpenPortable`. For the
+  portable-layout validation pass `-DARTC_BUILD_MAC_HOST=OFF`; `artemis-mac`
+  can at most serve as a desktop-GL smoke host.
+- **Desktop GL via CGL:** `-DARTC_TEST_CGL=ON` adds
+  `compositor_regressions` (CTest) and the `emote_preview` tool (not a
+  CTest). It needs a GUI/WindowServer session; `kCGLPFAAccelerated` can fail
+  over SSH/CI. It covers the coverage glyph shader's fill/outline pixels,
+  but not `TextMetricsForLayer` or the real `-medium` fallback load log.
+  When `ARTC_AUDIO_BACKEND=APPLE` is also selected, both CGL targets carry
+  the AVFoundation/CoreAudio/AudioToolbox/Foundation frameworks because they
+  recompile `ARTC_CORE_SOURCES` (which then includes `audio_apple.mm`).
+- **GLES/ANGLE coverage:** `font_style_regressions` is built only with
+  `ARTC_TEST_GLES` (needs ANGLE or `ARTC_GLES_TARGET`); the default macOS
+  build does not have it. Without ANGLE the real-GL text metrics/font-style
+  inheritance path is not exercised, though the headless
+  `font_layout_regressions` covers the fallback candidate order/resolver.
+- **Apple audio:** `ARTC_AUDIO_BACKEND=APPLE` needs a working CoreAudio
+  output device for `apple_audio_regressions`. It is independent of CGL;
+  either run it in a separate headless build or use the fixed combined CGL
+  build.
+
 ## Open coordination points
 
 - The Mac host's current direct-pack open call must be switched to

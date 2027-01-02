@@ -1029,6 +1029,14 @@ with the indicated candidates rather than become separate upstream PRs:
   resolves item 9 above for candidate 28. The write-only
   `dispatch_tag_pending_` flag and its stale malformed-bridge comment are
   removed; unknown-tag auditing is shared by both origins without it.
+- **`4341a4a` fix(tests): link Apple audio frameworks into CGL targets** —
+  the CGL `compositor_regressions` and `emote_preview` targets recompile
+  `ARTC_CORE_SOURCES`, which includes `audio_apple.mm` under
+  `ARTC_AUDIO_BACKEND=APPLE`, but linked only `artemis_deps` and OpenGL.
+  They now carry the same AVFoundation/CoreAudio/AudioToolbox/Foundation
+  frameworks as `artemis-mac`. This only fixes the combined CGL+APPLE build;
+  the macOS link/run still needs the operator. The Mac validation matrix and
+  platform limits are recorded in `docs/mac-portable-integration.md`.
 
 The Mac validation package and the X55 TEST deployment are based on
 `5e48598` plus these fixes; no other code changes are implied by this audit.
