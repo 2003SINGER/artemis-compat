@@ -205,13 +205,32 @@ FsLookup LookupFs(VfsRootState &rs, const std::string &logical, bool want_dir) {
     fs::file_status st;
     const ExactResult exact = ExactStatus(rs.root.path, logical, &st);
     if (exact == ExactResult::Found) {
-        if (!want_dir && fs::is_regular_file(st))
-            return FsLookup{true, false, logical};
-        if (want_dir && fs::is_directory(st))
-            return FsLookup{true, true, logical};
-        // The exact spelling exists with the other type; do not fall through
-        // to a differently-cased entry in the same root.
-        return FsLookup{};
+        const bool type_matches =
+            want_dir ? fs::is_directory(st) : fs::is_regular_file(st);
+        if (!type_matches) {
+            // The exact spelling exists with the other type; do not fall
+            // through to a differently-cased entry in the same root.
+            return FsLookup{};
+        }
+        // On a case-insensitive filesystem (APFS/NTFS defaults) an exact
+        // probe also matches a differently-cased on-disk name. Resolve the
+        // real spelling through the lazy index before falling back to the
+        // query spelling. `equivalent` keeps this safe when a case-sensitive
+        // root holds two casing variants or the index is stale: only use the
+        // indexed spelling when both paths name the same object.
+        BuildIndex(rs);
+        const auto it = rs.index.find(AsciiLower(logical));
+        if (it != rs.index.end() && it->second.is_dir == want_dir &&
+            it->second.actual != logical) {
+            std::error_code ec;
+            const fs::path exact_path =
+                RootFsPath(rs.root.path) / fs::u8path(logical);
+            const fs::path indexed_path =
+                RootFsPath(rs.root.path) / fs::u8path(it->second.actual);
+            if (fs::equivalent(exact_path, indexed_path, ec) && !ec)
+                return FsLookup{true, want_dir, it->second.actual};
+        }
+        return FsLookup{true, want_dir, logical};
     }
     // Missing or blocked exact path: consult the real directory index, which
     // never contains symbolic links.

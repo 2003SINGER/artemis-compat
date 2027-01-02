@@ -26,6 +26,7 @@ namespace fs = std::filesystem;
 namespace {
 
 int g_failures = 0;
+bool g_case_insensitive_fs = false;
 
 void Check(bool ok, const std::string &what) {
     if (!ok) {
@@ -157,6 +158,22 @@ fs::path UniqueTemp(const std::string &tag) {
            ("artc-" + tag + "-" +
             std::to_string(
                 std::chrono::steady_clock::now().time_since_epoch().count()));
+}
+
+// Some assertions describe behavior that can only be observed on a
+// case-sensitive filesystem (a folded lookup must go through the lazy index).
+// APFS and NTFS are case-insensitive by default; detect the test volume so
+// those index-only assertions can be gated without weakening the rest.
+bool ProbeCaseInsensitiveFs() {
+    const fs::path dir = UniqueTemp("casefs-probe");
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    if (ec) return false;
+    WriteText(dir / "CaseProbe.TXT", "probe");
+    const bool insensitive = fs::exists(dir / "caseprobe.txt", ec) && !ec;
+    std::error_code cleanup;
+    fs::remove_all(dir, cleanup);
+    return insensitive;
 }
 
 // ---------------------------------------------------------------------------
@@ -919,8 +936,13 @@ void TestHostVfsDirect() {
               "force root_a index build via folded lookup");
         WriteText(root_a / "External" / "NewCase.TXT", "external");
         std::vector<uint8_t> ext;
-        Check(!vfs.Read("external/newcase.txt", ext),
-              "stale index does not see externally added folded file");
+        // On a case-insensitive volume the OS itself resolves the externally
+        // created name regardless of the index, so only the index-dependent
+        // case-sensitive filesystem can observe the stale window.
+        if (!g_case_insensitive_fs) {
+            Check(!vfs.Read("external/newcase.txt", ext),
+                  "stale index does not see externally added folded file");
+        }
         vfs.Invalidate();
         Check(vfs.Read("external/newcase.txt", ext, &got) &&
                   Text(ext) == "external" &&
@@ -1414,6 +1436,7 @@ void TestFindFont() {
 } // namespace
 
 int main() {
+    g_case_insensitive_fs = ProbeCaseInsensitiveFs();
     TestPathSafetyHelpers();
     TestLooseAndOverlayCaseFolding();
     TestHostVfsDirect();
