@@ -155,7 +155,7 @@ background/resume acceptance must be reported separately from fake-EGL tests.
 ## Backend selection
 
 `ARTC_GRAPHICS_BACKEND` accepts AUTO, HEADLESS, GLES or DESKTOP_GL.
-`ARTC_AUDIO_BACKEND` accepts AUTO, OPENSL, OHAUDIO, APPLE or NULL.
+`ARTC_AUDIO_BACKEND` accepts AUTO, OPENSL, OHAUDIO, APPLE, SDL or NULL.
 
 | Platform | AUTO graphics | AUTO audio |
 | --- | --- | --- |
@@ -175,6 +175,14 @@ selected explicitly on macOS (`ARTC_AUDIO_BACKEND=APPLE`) for regression; the
 macOS desktop core still defaults to NULL audio. Its behavior checks live in
 `apple_audio_regressions` (macOS, needs a default output device). The Cocoa host
 is macOS-only.
+
+The SDL2 backend (`ARTC_AUDIO_BACKEND=SDL`) targets Linux/desktop hosts. It
+opens one SDL audio device per logical voice and lets PulseAudio/PipeWire mix
+them; `sdl_audio_regressions` exercises the backend under SDL's dummy driver.
+AUTO still picks NULL on Linux so headless test hosts stay silent. A
+cross-build can instead supply `ARTC_AUDIO_SDL=1` and SDL2 include/link flags
+through an existing target (the X55 toolchain does this) without selecting the
+CMake option.
 
 If the parent already owns EGL/GLES (for example ANGLE), set `ARTC_GLES_TARGET`
 to an existing interface target that supplies both matching headers and libraries.

@@ -334,13 +334,15 @@ a read-only symlink.
 ### Open items after the continuation
 
 1. The ART-01 authentication gate is unchanged; no auth bypass was attempted.
-2. Repeated QSAVE at non-text states can still hit the title framework's
-   `get_lastlog` nil; first normal-text QSAVE and subsequent QLOAD are clean.
+2. Repeated QSAVE at non-text states could hit the title framework's
+   `get_lastlog` nil; this was root-caused and fixed in the final follow-up
+   below (first normal-text QSAVE and subsequent QLOAD were clean in v3).
 3. BOWG import covers compiled `.asb` only. Text `.iet` read-node mapping
    needs a native-node-compatible parser (including closing/structural
    nodes); until then those sets are skipped.
-4. BGM-on-X55 was not captured because BGM was stopped before the successful
-   save; synthetic tests verify capture/restore and `onLoad` ordering.
+4. BGM-on-X55 was not captured in v3 because the host backend was silent and
+   BGM had stopped; synthetic tests verify capture/restore and `onLoad`
+   ordering. The final follow-up below adds a real SDL2 backend on X55.
    SE/voice persistence remains deliberately deferred.
 5. Full GLES `compositor_regressions` still stops on the pre-existing Mesa
    `outline darkens the border` assertion; new mask/edit blocks pass before
@@ -362,11 +364,12 @@ a read-only symlink.
   `scr.select` stays set; the next save therefore indexes one block past the
   current text and `getText` returns nil. The current block itself is still
   valid (`text0=table`), and a single choice-screen save works (as does the
-  first normal-text save), so this is a title-script/save-flow edge rather
-  than engine checkpoint-state corruption. `SaveSnapshot` rejects the failed
-  `onSave` callback without writing a checkpoint. No title-specific guard was
-  added; automated runs should avoid a second QSAVE while the same choice UI
-  is open.
+  first normal-text save), so this initially looked like a title-script edge.
+  Later ASB stack tracing showed the real cause in the engine: `EndEvent`
+  skipped the halted origin frame, letting `save.asb`'s `[return]` pop the
+  choice's pending caller frame and resume the story main loop behind the
+  open choice. The final follow-up below fixes this without a title-specific
+  guard.
 - **BOWG `.iet` mapping research:** real read-only samples confirm the native
   node stream differs from compat by dropped closing `[/if]` nodes, and for
   more complex scripts also by synthetic gotos (`[elseif]`) and indented
@@ -394,3 +397,95 @@ a read-only symlink.
   `lyedit`/`lyc mask` tag was dispatched in this probe, so real-Mali pixel
   validation of mask/edit remains open; GLES synthetic tests and headless
   pixel tests cover the implemented semantics.
+
+---
+
+## Final follow-up: real SDL2 audio and repeated-QSAVE fix (2027-01-02)
+
+**Additional code commits:** `f7aab07` (preserve the halted function-stack
+origin across the QSAVE thunk), `8370711` (SDL2 audio backend,
+`ARTC_AUDIO_BACKEND=SDL`, and `sdl_audio_regressions`). This section resolves
+the earlier repeated-QSAVE open item and replaces the X55 silent-backend
+limitation with real-audio measurements.
+
+### Build and test
+
+- AUTO/headless WSL: **41/41 ctest** pass, including the new synthetic
+  `qsave_story` case in `runtime_regressions`.
+- Explicit SDL WSL (`-DARTC_GRAPHICS_BACKEND=HEADLESS
+  -DARTC_AUDIO_BACKEND=SDL -DARTC_BUILD_TESTS=ON`): **42/42 ctest** pass,
+  including `sdl_audio_regressions` under SDL's dummy driver (presentation
+  clock, pause/resume, a voice created while paused, finite completion,
+  Stop/StopAll/restart; the dummy driver allows one device at a time, so
+  multi-voice concurrency is covered by the X55 run).
+- X55 ARM64 binary SHA-256
+  `7462ba26ff133e1fdee5c928217de62252b8cad62dab8ac1746f5d4d45114e74`,
+  built from `f7aab07` plus the SDL2 change committed as `8370711`.
+
+### Repeated QSAVE: ASB stack fix
+
+- **Trigger found by call-stack tracing:** on the choice screen the runner is
+  halted at `script.asb *select [stop]` with the choice's caller frame
+  (`call estag06`, return pc 16) below it. QSAVE from `onpush` opens
+  `dialog`/`fn.push`, which jumps to `script.asb *popfunc02` (the
+  function-stack call substitute). `EndEvent` used to skip the event origin
+  frame for every halted frame, so `save.asb`'s trailing `[return]` popped
+  the choice's caller frame at pc 16. The main loop then resumed at pc 16
+  behind the still-open choice, wrote a new `block=3` backlog entry, and the
+  next `get_lastlog` added 1 and read block 4 (nil).
+- **Fix:** `EndEvent` preserves the halted origin frame when the event
+  handler jumped to a `popfuncNN` thunk. Other halted transfers—most notably
+  the yes/no dialog's jump to `return_ui`—keep the previous skip behavior.
+  No title-script or backlog special case was added.
+- **Synthetic regression:** `runtime_regressions` adds `qsave_story.iet` and
+  `save.iet`: a halted choice plus a popfunc thunk and a save `[return]`.
+  Two consecutive QSAVE events must both return to the halted choice and keep
+  its caller frame; leaving the choice must consume that frame exactly once
+  and run the continuation once.
+- **X55 v4 real-device result** (`run-v4-save.sh`, 6200 frames, 204 s, window
+  found, peak RSS 185,440 KB): **44 checkpoints committed**, 44 thumbnail
+  writes, **0 ERROR**, **0 `backlog.lua:660`**. Of those, 30 commits occurred
+  in the 750–3650 choice-screen window where v3 wrote 30 thumbnails but
+  committed only the first and errored on the next 29. The remaining 14
+  commits occurred after the choice exited and story text resumed.
+
+### SDL2 audio backend
+
+- Implementation: one SDL audio device per logical voice, matching the
+  Apple/OHAudio model; a shared feed thread decodes Vorbis into per-voice
+  SPSC rings; the callback pads underruns, applies software gain/pan, counts
+  presented frames and marks end; `Play`/`PlayStream`/`Stop`/`StopAll`/
+  `IsPlaying`/`PlaybackMs`/`SetVolume`/`SetPan`/`PauseAll`/`ResumeAll` are
+  implemented. CMake exposes `ARTC_AUDIO_BACKEND=SDL`; X55 also supplies
+  `ARTC_AUDIO_SDL` and links SDL2 through its existing external target.
+- **X55 v4 save/audio run** (`log-art05-v4-save.log`):
+  - `audio: SDL backend ready (driver=pulseaudio)`; 122 successful
+    `audio: SDL play` calls; 0 `SDL_OpenAudioDevice failed`, 0 format
+    mismatches, 0 `audio: SDL underruns=` warnings.
+  - PulseAudio `sink-inputs` showed the game's 44.1 kHz and 48 kHz SDL
+    streams (including two concurrent streams during the title/startup
+    window).
+  - Default-sink monitor capture over the startup/title window:
+    **950,272** stereo frames at 48 kHz, maximum 1-second **RMS 5065.5**,
+    **peak 21980**, **3/19** one-second windows above the 20 RMS floor. Raw
+    game audio was deleted; only the numeric summary is retained.
+  - 13 warnings: 12 pre-existing missing `image/xga/bg/*` images and one
+    missing `sound/ogg/bgm/bgm10.ogg` (reported as an audio warning, not an
+    SDL open failure).
+- **X55 v4 QLOAD** (`run-v4-load4.sh`, 5200 frames, 145 s, peak RSS
+  165,740 KB): key 116 → `adv_qload`; key 13 → `yesno_click btn=bt_yes`;
+  `load: v2 checkpoint restored via onLoad: save1220.dat layers=121`;
+  **0 ERROR**, 14 warnings (13 background images + 1 missing BGM), 12 SDL
+  plays after load, 0 audio open failures/underruns. This revalidates
+  checkpoint restore with the real audio backend active.
+- **Story/BGM probe** (`run-v4-bgm.sh`): selecting the first choice reached
+  real story text and issued `splay :bgm/bgm02.ogg` and
+  `seplay :se/se022.ogg`; 20 QSAVE checkpoints committed during story text
+  with 0 ERROR. The test pack contains only eight small OGG assets (system
+  SE and title voices); `bgm10`, `bgm02` and `se022` are absent, so those
+  opens warn `cannot open Vorbis stream`. Consequently real BGM
+  capture/restore is still not demonstrated on this X55 sample; the backend
+  is no longer silent and now reports the missing assets accurately.
+- **X55 post-run state:** ES active, only `emulationstation` PID 2264, GPU
+  governor `simple_ondemand`, `/dev/shm` empty, no residual `artc`/`parec`
+  process, no test overlays under the v4 `ART-05/Patches` directory.
