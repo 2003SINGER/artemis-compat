@@ -32,7 +32,17 @@ python3 tools/macos/portable.py "$ROOT" "$BUILD/artemis-mac" --id mygame --pack 
 
 - 《野良与皇女与流浪猫之心 2》HARUKAZE 版使用 `root.pfs`。已验证片头、标题、Start、点击推进和中文对白。移动到带空格的中文路径后，重启成功读取 `Save/system.dat`。剧情存档跨端互读未验收。
 - Kissrim 使用 `Kissrim.pfs` 和原有 `.000`、`.040`。实验参数 `--scheduled-boot` 通过帧循环执行首个 IET，使初始化子程序先返回。`--zero-if-unset g.win32x64` 只在变量缺失时补零。两项默认关闭，可传给构建器或 Mac 宿主。Mac 已实测加载 21 个 PC 效果文件，未验证全部效果的视觉一致性。X55 的 batch4 宿主与此构建有差异。
-- Kissrim 的认证脚本此前在 `system/extend/auth.lua:102` 请求退出，根因是 Lua 宿主缺 `e:convertEncoding`，导致 `script.ini` 解析失败、`init.steam` 未生效。现已补上 CP932/UTF-8/UTF-16 的通用编码转换；`ctest` 39/39 通过。补丁后游戏进入 `steam.lua:35` 的 CRC 校验。宿主仍没有 Steamworks 的 `callnative` 后端；单独实现 `file_crc` 会让脚本把空 `callnative` 结果误判为成功（属于绕过认证，因此未合入）。在 macOS 上合法通过认证需要拥有 AppID `4031490` 的 Steam 账号、已登录的 Steam 客户端与官方 macOS Steamworks SDK；否则请使用 Windows/Steam 或 Proton。调查记录见 `games/TEMP/artemis/kissrim-auth-findings.md`。
+- 原生宿主已补齐 `e:convertEncoding`。这份样本在原生宿主的 `steam.lua:35` 请求退出。独立核对 EXE 和两个 DLL 的 CRC-32 均符合配置。宿主缺少 `file_crc` 及 Steamworks 原生调用支持，不能将空返回值视为成功。此结果不能判断 Windows 版是否需要预先打开 Steam。
+
+### 使用本机 CrossOver 运行 Windows 版
+
+对于把存档写到 EXE 旁 `savedata/` 的可信版本，可用单独的 [CrossOver 启动器](tools/macos/CrossOver.swift)。它直接启动 Windows EXE，不使用原生兼容引擎。需要安装可用的 `/Applications/CrossOver.app`。本机用 CrossOver 26.3 和现有 Kissrim 游戏目录，未手动启动 Steam 即进入语言选择，生成了 `Save/saveg.dat`、`Save/system.dat`。尚未验证剧情、手动存读档及其他版本。
+
+```sh
+python3 tools/macos/crossover.py "$ROOT" Kissrim.exe --id kissrim
+```
+
+`ROOT` 指单作目录。可追加 `--icns 本地图标.icns`。已有同名 App 时构建器会停止。每款游戏使用独立的 `--id`。首次启动在 `~/Library/Caches/local.portable.<id>.cx/Bottles/` 创建专用容器。启动器在容器内重建到 `Game/` 各项的链接，把 `savedata/` 指向同级 `Save/`，不复制游戏包。原先的 `Game/savedata/` 不会自动导入。只适用于已核对存档路径的游戏。软链接不能隔离不可信的程序。移动时保留 App、Game 和 Save，关闭游戏后再清理容器。
 
 
 ## 便携游戏目录
