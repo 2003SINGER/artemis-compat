@@ -189,6 +189,12 @@ private:
     std::string event_file_;
     size_t event_pc_ = 0;
     bool event_halted_ = false;
+    // Last jump issued by an event handler that interrupted a halted frame.
+    // A jump to a popfuncNN function-stack thunk behaves like a call into
+    // fn.push and must keep that halted origin alive for its [return] (see
+    // EndEvent).
+    std::string event_jump_label_;
+    bool event_jump_seen_ = false;
     // Bare label -> script file, indexed from every loaded script. Later loads
     // override earlier ones (macro2.iet redefines game_start, …).
     std::map<std::string, std::string> global_labels_;

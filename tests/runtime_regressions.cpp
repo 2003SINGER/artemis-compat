@@ -1252,6 +1252,13 @@ int main(int argc, char** argv) {
         {"park.iet", "*park\n[call file=\"ui.iet\" label=\"ui\"]\n[calllua function=dlgright]\n[stop]\n"},
         {"menu2.iet", "*menu2\n[calllua function=dlgright]\n[return]\n"},
         {"ui.iet", "*ui\n[stop]\n"},
+        {"qsave_story.iet",
+         "*main\n[call label=\"open\"]\n[calllua function=\"qafter_choice\"]\n[stop]\n"
+         "*open\n[jump label=\"select\"]\n"
+         "*select\n[stop]\n"
+         "*select_exit\n[calllua function=\"qchoice_done\"]\n[return]\n"
+         "*popfunc02\n[calllua function=\"qsave_fnpush\"]\n"},
+        {"save.iet", "*save\n[calllua function=\"qsave_commit\"]\n[return]\n"},
         {"branch.iet", "*branch\n"
                        "[if estimate=\"$t.flag == 1\"]\n[calllua function=hitA]\n"
                        "[elseif estimate=\"$t.flag == 2\"]\n[calllua function=hitB]\n"
@@ -1401,6 +1408,50 @@ int main(int argc, char** argv) {
           "return-ui call round-trips to the same story cursor and wait");
     Check(script.DoString("assert(#e:getScriptStack()==1)", "round-trip stack"),
           "no frames leak across the menu round-trip");
+
+    // QSAVE while a [stop]-parked choice screen is open. The event handler
+    // jumps through a popfuncNN function-stack thunk (fn.push) into a save
+    // script; the save's [return] must resume the halted choice, not pop the
+    // choice caller frame. Otherwise the story advances behind the still-open
+    // choice and a second save sees a backlog block that no longer matches
+    // the active selection (backlog.lua pairs(nil) crash).
+    Check(script.DoString(
+              "qsaves=0; qafter=0; qchoice=0; "
+              "function qsave_fnpush(e) e:tag{'jump',file='save.iet',label='save'} end; "
+              "function qsave_commit(e) qsaves=qsaves+1 end; "
+              "function qafter_choice(e) qafter=qafter+1 end; "
+              "function qchoice_done(e) qchoice=qchoice+1 end",
+              "qsave halted-choice callbacks"), "define qsave halted-choice callbacks");
+    Check(runner.Jump("qsave_story.iet", "main"), "load qsave choice scenario");
+    for (int i = 0; i < 8 && !runner.Halted(); ++i) runner.ExecuteLine(script);
+    Check(runner.Halted() && runner.CurrentFile() == "qsave_story.iet",
+          "choice scenario parks on its [stop]");
+    for (int save = 1; save <= 2; ++save) {
+        const auto qev = runner.BeginEvent(script);
+        Check(qev != 0, "qsave event opens on halted choice");
+        Check(runner.Jump("qsave_story.iet", "popfunc02"),
+              "event jumps to the function-stack thunk");
+        runner.EndEvent(qev);
+        for (int i = 0; i < 8 && !runner.Halted(); ++i) runner.ExecuteLine(script);
+        const std::string qcheck =
+            "assert(qsaves==" + std::to_string(save) +
+            " and qafter==0); assert(#e:getScriptStack()==2)";
+        Check(script.DoString(qcheck, "qsave halted-choice state"),
+              "save returns to the halted choice and preserves its caller frame");
+        Check(runner.Halted() && runner.CurrentFile() == "qsave_story.iet" &&
+                  runner.CurrentIndex() == 7,
+              "repeated QSAVE keeps the choice [stop] as the current position");
+    }
+    Check(runner.Jump("qsave_story.iet", "select_exit"),
+          "choice exits after the repeated QSAVE");
+    for (int i = 0; i < 8 && !runner.Halted(); ++i) runner.ExecuteLine(script);
+    Check(script.DoString(
+              "assert(qsaves==2 and qchoice==1 and qafter==1); "
+              "assert(#e:getScriptStack()==1)",
+              "qsave choice exit"),
+          "choice exit consumes the preserved caller frame exactly once");
+    Check(runner.Halted() && runner.CurrentFile() == "qsave_story.iet",
+          "story continues to its next [stop] after the choice exit");
 
     // Text .iet conditionals: [if]/[elseif]/[else]/[/if] compile to branch
     // metadata so only the taken branch runs (they used to fall through and

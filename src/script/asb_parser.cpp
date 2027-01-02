@@ -137,6 +137,10 @@ bool AsbRunner::Jump(const std::string &file, const std::string &label) {
         Log(kLogError, "asb: no pack source for jump");
         return false;
     }
+    if (event_entry_ && event_halted_ && event_wait_valid_) {
+        event_jump_label_ = label;
+        event_jump_seen_ = true;
+    }
     // A jump whose file is omitted resolves a bare label: prefer the current
     // script (official same-file semantics), then the cross-file index built
     // from the boot macro scripts. A still-unresolved target with no script
@@ -372,6 +376,8 @@ uint64_t AsbRunner::BeginEvent(LuaEngine& lua) {
     event_halted_ = halted_;
     event_entry_ = ++next_event_;
     event_revision_ = flow_revision_;
+    event_jump_label_.clear();
+    event_jump_seen_ = false;
     return event_entry_;
 }
 
@@ -383,6 +389,8 @@ void AsbRunner::DiscardFlow() {
     event_entry_=0;
     event_wait_valid_=false;
     event_lua_=nullptr;
+    event_jump_label_.clear();
+    event_jump_seen_=false;
     ++flow_revision_;
     loaded_=false;
     halted_=true;
@@ -544,28 +552,45 @@ bool AsbRunner::RestoreFlow(const CheckpointFlow& flow, std::string& error) {
 
 void AsbRunner::EndEvent(uint64_t token) {
     if (!token || token != event_entry_) return;
+    // fn.push implementations (dialog, save, UI functions) jump through a
+    // popfuncNN thunk in script.asb. A jump to that thunk is a call into the
+    // function stack even when the event interrupted a [stop]-parked UI, so
+    // its final [return] must come back to the halted origin. Without this,
+    // QSAVE from the choice screen (script.asb *select [stop], with the
+    // choose UI's caller frame below) lets save.asb's [return] pop that
+    // caller frame and advance the story block behind the still-open choice.
+    // Other halted transfers (notably the yes/no dialog's jump to its
+    // return_ui close routine) keep the existing skip behavior below.
+    const bool keep_halted_origin =
+        event_halted_ && event_jump_seen_ &&
+        event_jump_label_.compare(0, 7, "popfunc") == 0;
     if (flow_revision_ == event_revision_) {
         // Handler made no control transfer: hand the suspended wait back.
         if (event_wait_valid_ && event_lua_) event_lua_->RestoreWait(event_wait_);
-    } else if (event_wait_valid_ && event_lua_ && !event_halted_) {
+    } else if (event_wait_valid_ && event_lua_ &&
+               (!event_halted_ || keep_halted_origin)) {
         // The handler transferred control without a call adopting the wait
         // (plain jump to a menu script): the interrupted position becomes a
         // single return frame so the target's [return] lands back here.
         // Exactly one frame is pushed, keeping the framework's
         // getScriptStack() pairing (story below menu) intact.
         //
-        // A position already halted at [stop] (event_halted_) has no
-        // continuation: the yesno dialog framework parks dialog_open at
+        // A position already halted at [stop] (event_halted_) normally has
+        // no continuation: the yesno dialog framework parks dialog_open at
         // [stop], then jumps from the click handler to dialog_close and
         // expects dialog_close's [return] to land at the real caller below
         // (adv_title's resume line). Preserving the dead frame would strand
-        // that [return] on the [stop] and freeze the runner.
+        // that [return] on the [stop] and freeze the runner. keep_halted_origin
+        // is the fn.push exception: its popfuncNN thunk is a call substitute,
+        // so the halted origin is a real continuation.
         callstack_.push_back({event_file_, event_pc_, event_halted_,
                               event_lua_, event_wait_});
     }
     // A call-transferred handler already adopted the wait into its frame.
     event_wait_valid_ = false;
     event_lua_ = nullptr;
+    event_jump_label_.clear();
+    event_jump_seen_ = false;
     event_entry_ = 0;
 }
 
