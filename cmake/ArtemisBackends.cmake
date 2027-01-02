@@ -2,8 +2,8 @@
 # standalone JNI/Activity host is built by an embedded consumer.
 set(ARTC_GRAPHICS_BACKEND AUTO CACHE STRING "Renderer: AUTO, HEADLESS, GLES or DESKTOP_GL")
 set_property(CACHE ARTC_GRAPHICS_BACKEND PROPERTY STRINGS AUTO HEADLESS GLES DESKTOP_GL)
-set(ARTC_AUDIO_BACKEND AUTO CACHE STRING "Audio: AUTO, OPENSL, OHAUDIO, APPLE or NULL")
-set_property(CACHE ARTC_AUDIO_BACKEND PROPERTY STRINGS AUTO OPENSL OHAUDIO APPLE NULL)
+set(ARTC_AUDIO_BACKEND AUTO CACHE STRING "Audio: AUTO, OPENSL, OHAUDIO, APPLE, SDL or NULL")
+set_property(CACHE ARTC_AUDIO_BACKEND PROPERTY STRINGS AUTO OPENSL OHAUDIO APPLE SDL NULL)
 set(ARTC_GLES_TARGET "" CACHE STRING "Existing target providing matching EGL/GLES libraries and headers")
 string(TOUPPER "${ARTC_GRAPHICS_BACKEND}" _artc_graphics)
 string(TOUPPER "${ARTC_AUDIO_BACKEND}" _artc_audio)
@@ -79,6 +79,22 @@ elseif(_artc_audio STREQUAL "APPLE")
     target_link_libraries(artemis_platform INTERFACE
         "-framework AVFoundation" "-framework CoreAudio"
         "-framework AudioToolbox" "-framework Foundation")
+elseif(_artc_audio STREQUAL "SDL")
+    # Linux/desktop SDL2 audio. AUTO keeps NULL so headless test hosts stay
+    # silent; Linux/X55 hosts select this explicitly (or supply ARTC_AUDIO_SDL
+    # and SDL2 through their existing SDL target, as the X55 toolchain does).
+    if(ANDROID OR OHOS OR APPLE)
+        message(FATAL_ERROR "SDL audio is for Linux/desktop hosts, not Android/OHOS/Apple")
+    endif()
+    find_package(SDL2 QUIET)
+    if(TARGET SDL2::SDL2)
+        target_link_libraries(artemis_platform INTERFACE SDL2::SDL2)
+    else()
+        find_package(PkgConfig REQUIRED)
+        pkg_check_modules(ARTC_SDL2 REQUIRED IMPORTED_TARGET sdl2)
+        target_link_libraries(artemis_platform INTERFACE PkgConfig::ARTC_SDL2)
+    endif()
+    target_compile_definitions(artemis_platform INTERFACE ARTC_AUDIO_SDL=1)
 elseif(NOT _artc_audio STREQUAL "NULL")
     message(FATAL_ERROR "Unknown ARTC_AUDIO_BACKEND: ${ARTC_AUDIO_BACKEND}")
 endif()

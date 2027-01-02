@@ -98,6 +98,13 @@ if(ARTC_PLATFORM_DEFINES AND "ARTC_AUDIO_APPLE=1" IN_LIST ARTC_PLATFORM_DEFINES)
     target_link_libraries(apple_audio_regressions PRIVATE artemis_core)
     add_test(NAME apple_audio_regressions COMMAND apple_audio_regressions)
 endif()
+if(ARTC_PLATFORM_DEFINES AND "ARTC_AUDIO_SDL=1" IN_LIST ARTC_PLATFORM_DEFINES)
+    add_executable(sdl_audio_regressions sdl_audio_regressions.cpp)
+    target_link_libraries(sdl_audio_regressions PRIVATE artemis_core)
+    add_test(NAME sdl_audio_regressions COMMAND sdl_audio_regressions)
+    set_tests_properties(sdl_audio_regressions PROPERTIES
+        ENVIRONMENT "SDL_AUDIODRIVER=dummy")
+endif()
 
 add_executable(asb_runner_regressions asb_runner_regressions.cpp)
 target_link_libraries(asb_runner_regressions PRIVATE artemis_core)
