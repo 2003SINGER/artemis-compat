@@ -860,6 +860,7 @@ bool LuaEngine::Init(PackManager *packs, const Ini &systemIni,
         lua_CFunction fn;
     } methods[] = {
         {"tag", l_tag}, {"var", l_var}, {"isFileExists", l_isFileExists},
+        {"convertEncoding", l_convertEncoding},
         {"include", l_include}, {"debug", l_debug}, {"now", l_now},
         {"debugSkip", l_debugSkip}, {"file", l_file},
         {"setTagFilter", l_setTagFilter},
@@ -1052,6 +1053,211 @@ int LuaEngine::l_file(lua_State *L) {
         return 1;
     }
     lua_pushlstring(L, reinterpret_cast<const char *>(bytes.data()), bytes.size());
+    return 1;
+}
+
+namespace {
+
+// Encoding labels accepted by e:convertEncoding. The framework's own helpers
+// pass "sjis"/"utf8"; UTF-16 is part of the same conversion surface. Match
+// labels case-insensitively and ignore '-', '_' and spaces so "UTF-8",
+// "utf8", "Shift_JIS" and "shift-jis" all select the same code page.
+// Unknown labels fall back to UTF-8, as the reference host adapter does.
+enum class TextEncoding { Utf8, Cp932, Utf16Le, Utf16Be };
+
+TextEncoding ClassifyEncoding(const std::string &raw, bool *known) {
+    std::string label;
+    label.reserve(raw.size());
+    for (unsigned char c : raw) {
+        if (c == '-' || c == '_' || c == ' ') continue;
+        label += static_cast<char>(std::tolower(c));
+    }
+    *known = true;
+    if (label == "sjis" || label == "shiftjis" || label == "cp932" ||
+        label == "ms932" || label == "windows31j" || label == "xsjis")
+        return TextEncoding::Cp932;
+    if (label == "utf16le" || label == "utf16" || label == "ucs2" ||
+        label == "unicode")
+        return TextEncoding::Utf16Le;
+    if (label == "utf16be") return TextEncoding::Utf16Be;
+    if (label == "utf8" || label == "unicode11utf8" || label == "unicode20utf8" ||
+        label == "xunicode20utf8")
+        return TextEncoding::Utf8;
+    *known = false;
+    return TextEncoding::Utf8;
+}
+
+void AppendUtf8CodePoint(std::string &out, uint32_t cp) {
+    if (cp < 0x80) {
+        out += static_cast<char>(cp);
+    } else if (cp < 0x800) {
+        out += static_cast<char>(0xC0 | (cp >> 6));
+        out += static_cast<char>(0x80 | (cp & 0x3F));
+    } else if (cp < 0x10000) {
+        out += static_cast<char>(0xE0 | (cp >> 12));
+        out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+        out += static_cast<char>(0x80 | (cp & 0x3F));
+    } else {
+        out += static_cast<char>(0xF0 | (cp >> 18));
+        out += static_cast<char>(0x80 | ((cp >> 12) & 0x3F));
+        out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+        out += static_cast<char>(0x80 | (cp & 0x3F));
+    }
+}
+
+uint16_t ReadUtf16Unit(const std::string &in, size_t offset, bool little) {
+    const uint16_t a = static_cast<unsigned char>(in[offset]);
+    const uint16_t b = static_cast<unsigned char>(in[offset + 1]);
+    return little ? static_cast<uint16_t>(a | (b << 8))
+                  : static_cast<uint16_t>((a << 8) | b);
+}
+
+bool Utf16ToUtf8(const std::string &in, bool little, std::string &out) {
+    out.clear();
+    out.reserve(in.size());
+    size_t i = 0;
+    if (in.size() >= 2) {
+        const unsigned char b0 = static_cast<unsigned char>(in[0]);
+        const unsigned char b1 = static_cast<unsigned char>(in[1]);
+        if (little && b0 == 0xFF && b1 == 0xFE) i = 2;
+        else if (!little && b0 == 0xFE && b1 == 0xFF) i = 2;
+    }
+    while (i + 1 < in.size()) {
+        const uint16_t unit = ReadUtf16Unit(in, i, little);
+        i += 2;
+        uint32_t cp = unit;
+        if (unit >= 0xD800 && unit <= 0xDBFF) {
+            if (i + 1 >= in.size()) return false;
+            const uint16_t low = ReadUtf16Unit(in, i, little);
+            if (low < 0xDC00 || low > 0xDFFF) return false;
+            i += 2;
+            cp = 0x10000 + ((static_cast<uint32_t>(unit) - 0xD800) << 10) +
+                 (static_cast<uint32_t>(low) - 0xDC00);
+        } else if (unit >= 0xDC00 && unit <= 0xDFFF) {
+            return false;
+        }
+        AppendUtf8CodePoint(out, cp);
+    }
+    return i == in.size();
+}
+
+bool Utf8ToUtf16(const std::string &in, bool little, std::string &out) {
+    out.clear();
+    out.reserve(in.size() * 2);
+    auto put = [&](uint16_t unit) {
+        if (little) {
+            out += static_cast<char>(unit & 0xFF);
+            out += static_cast<char>(unit >> 8);
+        } else {
+            out += static_cast<char>(unit >> 8);
+            out += static_cast<char>(unit & 0xFF);
+        }
+    };
+    size_t i = 0;
+    while (i < in.size()) {
+        const unsigned char c = static_cast<unsigned char>(in[i]);
+        uint32_t cp;
+        size_t n;
+        if (c < 0x80) { cp = c; n = 1; }
+        else if ((c & 0xE0) == 0xC0) { cp = c & 0x1F; n = 2; }
+        else if ((c & 0xF0) == 0xE0) { cp = c & 0x0F; n = 3; }
+        else if ((c & 0xF8) == 0xF0) { cp = c & 0x07; n = 4; }
+        else return false;
+        if (i + n > in.size()) return false;
+        for (size_t k = 1; k < n; ++k) {
+            const unsigned char cc = static_cast<unsigned char>(in[i + k]);
+            if ((cc & 0xC0) != 0x80) return false;
+            cp = (cp << 6) | (cc & 0x3F);
+        }
+        i += n;
+        if (cp >= 0x10000) {
+            if (cp > 0x10FFFF) return false;
+            cp -= 0x10000;
+            put(static_cast<uint16_t>(0xD800 + (cp >> 10)));
+            put(static_cast<uint16_t>(0xDC00 + (cp & 0x3FF)));
+        } else if (cp >= 0xD800 && cp <= 0xDFFF) {
+            return false;
+        } else {
+            put(static_cast<uint16_t>(cp));
+        }
+    }
+    return true;
+}
+
+bool ConvertText(const std::string &in, TextEncoding from, TextEncoding to,
+                 std::string &out) {
+    if (from == to) {
+        out = in;
+        return true;
+    }
+    std::string utf8;
+    switch (from) {
+    case TextEncoding::Utf8: utf8 = in; break;
+    case TextEncoding::Cp932: if (!ShiftJisToUtf8(in, utf8)) return false; break;
+    case TextEncoding::Utf16Le: if (!Utf16ToUtf8(in, true, utf8)) return false; break;
+    case TextEncoding::Utf16Be: if (!Utf16ToUtf8(in, false, utf8)) return false; break;
+    }
+    switch (to) {
+    case TextEncoding::Utf8: out = std::move(utf8); break;
+    case TextEncoding::Cp932: if (!Utf8ToShiftJis(utf8, out)) return false; break;
+    case TextEncoding::Utf16Le: if (!Utf8ToUtf16(utf8, true, out)) return false; break;
+    case TextEncoding::Utf16Be: if (!Utf8ToUtf16(utf8, false, out)) return false; break;
+    }
+    return true;
+}
+
+} // namespace
+
+// e:convertEncoding({from=…, to=…, source=…}) — the framework's code_sjis /
+// code_utf8 helpers route every pack/CSV/config transcode through this call.
+// Returns the converted bytes (Lua strings are 8-bit clean), or nil when the
+// argument, source or encoding is unusable. An invalid byte sequence in the
+// declared source encoding fails instead of silently corrupting the text.
+int LuaEngine::l_convertEncoding(lua_State *L) {
+    if (!lua_istable(L, 2)) {
+        lua_pushnil(L);
+        return 1;
+    }
+    auto text = [&](const char *key) -> std::string {
+        lua_getfield(L, 2, key);
+        size_t n = 0;
+        const char *p = lua_tolstring(L, -1, &n);
+        std::string s = p ? std::string(p, n) : std::string();
+        lua_pop(L, 1);
+        return s;
+    };
+    lua_getfield(L, 2, "source");
+    if (!lua_isstring(L, -1)) {
+        lua_pop(L, 1);
+        lua_pushnil(L);
+        return 1;
+    }
+    size_t source_size = 0;
+    const char *source = lua_tolstring(L, -1, &source_size);
+    std::string input(source, source_size);
+    lua_pop(L, 1);
+
+    const std::string from_raw = text("from");
+    const std::string to_raw = text("to");
+    bool from_known = true;
+    bool to_known = true;
+    const TextEncoding from = ClassifyEncoding(from_raw, &from_known);
+    const TextEncoding to = ClassifyEncoding(to_raw, &to_known);
+    if (!from_known || !to_known) {
+        static std::set<std::string> reported;
+        const std::string label = !from_known ? from_raw : to_raw;
+        if (reported.insert(label).second)
+            Log(kLogWarn, "convertEncoding: unsupported encoding label '" + label +
+                              "', using UTF-8");
+    }
+    std::string output;
+    if (!ConvertText(input, from, to, output)) {
+        Log(kLogWarn, "convertEncoding: invalid " + from_raw + " input (" +
+                          std::to_string(input.size()) + " bytes)");
+        lua_pushnil(L);
+        return 1;
+    }
+    lua_pushlstring(L, output.data(), output.size());
     return 1;
 }
 

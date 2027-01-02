@@ -908,9 +908,9 @@ int main(int argc, char** argv) {
     scene_tga.append("\xff\0\0\xff", 4);
     const std::map<std::string,std::string> files = {
         {"flow_main.iet", "*start\n[stepFM0]\n[call file=\"flow_sub.iet\" label=\"sub\"]\n[stepFM2]\n[return]\n"},
-        {"flow_sub.iet", "*sub\n[stepFS1]\n[stepFS2]\n[return]\n"},
-        {"image.tga", scene_tga},
-        {"font.ttf", "synthetic font placeholder"},
+         {"flow_sub.iet", "*sub\n[stepFS1]\n[stepFS2]\n[return]\n"},
+         {"image.tga", scene_tga},
+         {"font.ttf", "synthetic font placeholder"},
         {"main.iet", "*main\n[calllua function=redirect]\n[calllua function=wrong]\n[stop]\n"},
         {"next.iet", "*next\n[calllua function=right]\n"},
         {"menu.iet", "*menu\n[calllua function=right]\n[return]\n"},
@@ -961,10 +961,36 @@ int main(int argc, char** argv) {
     Check(!fixture.Exists("../"+loose_name) && !fixture.Read(loose,loose_bytes),
         "loose resource lookup stays relative to the game directory");
     std::filesystem::remove(loose);
-    artc::AsbRunner runner;runner.SetPackSource(&fixture);
-    artc::LuaEngine script;
-    Check(script.Init(&fixture,ini,"android",1280,720), "script engine init");
-    runner.SetLuaEngine(&script);
+     artc::AsbRunner runner;runner.SetPackSource(&fixture);
+     artc::LuaEngine script;
+     Check(script.Init(&fixture,ini,"android",1280,720), "script engine init");
+     // e:convertEncoding: the framework's code_sjis/code_utf8 helpers use it
+     // for script.ini and CSV reads. CP932<->UTF-8 is the documented pair;
+     // UTF-16LE/BE are handled by the same bridge for other Artemis titles.
+     // Lua strings are 8-bit clean, so binary sources and NUL bytes survive.
+     Check(script.DoString(R"LUA(
+         local sjis = string.char(0x83,0x65,0x83,0x58,0x83,0x67) -- テスト in CP932
+         local utf8 = e:convertEncoding{from="sjis", to="utf8", source=sjis}
+         assert(utf8 == "テスト", "sjis to utf8")
+         assert(e:convertEncoding{from="utf8", to="sjis", source=utf8} == sjis, "utf8 to sjis")
+         assert(e:convertEncoding{from="Shift_JIS", to="UTF-8", source=sjis} == utf8, "aliases")
+         local binary = "A\0B\128"
+         assert(e:convertEncoding{from="utf8", to="utf8", source=binary} == binary, "identity keeps NUL bytes")
+         local ini = "steam = on\r\nsteam_appid = 4031490\r\n"
+         assert(e:convertEncoding{from="sjis", to="utf8", source=ini} == ini, "ASCII script.ini")
+         local u16le = string.char(0x41,0x00,0x42,0x30)
+         local u16be = string.char(0x00,0x41,0x30,0x42)
+         assert(e:convertEncoding{from="utf8", to="utf16le", source="Aあ"} == u16le, "utf8 to utf16le")
+         assert(e:convertEncoding{from="utf16le", to="utf8", source=u16le} == "Aあ", "utf16le to utf8")
+         assert(e:convertEncoding{from="utf8", to="utf-16be", source="Aあ"} == u16be, "utf8 to utf16be")
+         assert(e:convertEncoding{from="utf-16be", to="utf8", source=u16be} == "Aあ", "utf16be to utf8")
+         assert(e:convertEncoding{from="utf16le", to="utf8", source=string.char(0xFF,0xFE)..u16le} == "Aあ", "UTF-16 BOM")
+         assert(e:convertEncoding{from="utf8", to="sjis", source="plain"} == "plain", "ASCII UTF-8 to CP932")
+         assert(e:convertEncoding{from="utf8", to="sjis", source=string.char(0xF0,0x9F,0x98,0x80)} == nil, "unmappable code point")
+         assert(e:convertEncoding{from="sjis", to="utf8", source=string.char(0x81)} == nil, "truncated CP932")
+         assert(e:convertEncoding{from="utf8", to="sjis", source=nil} == nil, "missing source")
+     )LUA", "convertEncoding"), "e:convertEncoding transcodes CP932/UTF-8/UTF-16 and rejects invalid input");
+     runner.SetLuaEngine(&script);
     script.SetJumpHandler([&](const std::string& f,const std::string& l){runner.Jump(f,l);});
     Check(script.DoString("value=0; function redirect(e) e:tag{'jump',file='next.iet',label='next'} end; "
                           "function right(e) value=value+1 end; function wrong(e) error('stale script') end",
