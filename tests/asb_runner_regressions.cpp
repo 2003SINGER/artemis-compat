@@ -2,9 +2,9 @@
 //
 // Fixtures are synthetic .iet text scripts packed into a generated pf8 (same
 // writer as pf8_regressions) plus a minimal LuaEngine. Tag dispatch on an
-// unregistered tag is a no-op that emits the first-seen `tag[trace]` line, so
-// the *order* of unique step tags is the execution trace — no game assets,
-// no GL.
+// unregistered tag is a no-op that emits the first-seen `tag[trace]` line and
+// one audit WARN; the *order* of unique step tags is the execution trace — no
+// game assets, no GL.
 //
 // Covered: linear+jump, 3-deep nested call/return, cross-file call/return,
 // the [return]→call resume point (pc_pending_), event-frame resume, DiscardFlow.
@@ -355,8 +355,9 @@ int main() {
         Check(runner.StackFiles().size() == 2, "post-discard call keeps its caller frame");
         Run(runner, lua);
         artc::SetLogSink(nullptr);
-        Check(trace.count("stepP0") == 1, "caller step ran before the call");
-        Check(trace.count("stepS2") == 1, "callee body ran");
+        Check(trace.count("tag[trace]: stepP0") == 1,
+              "caller step ran before the call");
+        Check(trace.count("tag[trace]: stepS2") == 1, "callee body ran");
         Check(runner.StackFiles().size() == 1,
               "callee return popped the caller frame instead of halting empty");
     }
@@ -392,8 +393,10 @@ int main() {
         Check(lua.IsWaiting(), "restore current wait");
         Run(runner, lua);
         artc::SetLogSink(nullptr);
-        Check(trace.count("stepFM0") == 1 && trace.count("stepFS1") == 1 &&
-              trace.count("stepFS2") == 1 && trace.count("stepFM2") == 1,
+        Check(trace.count("tag[trace]: stepFM0") == 1 &&
+              trace.count("tag[trace]: stepFS1") == 1 &&
+              trace.count("tag[trace]: stepFS2") == 1 &&
+              trace.count("tag[trace]: stepFM2") == 1,
               "restored flow continues once through caller and callee");
 
         const auto before = runner.StackFiles();

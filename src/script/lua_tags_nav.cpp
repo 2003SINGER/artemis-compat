@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <filesystem>
 #include <string>
 
 namespace artc {
@@ -171,6 +172,188 @@ bool LuaEngine::TagSave(const std::string &tag, TagAttrs &m) {
     return true;
 }
 
+// [syssave] — core SaveAction::SystemSave: persist the system variable bank
+// (system.dat + pending read history), without touching a gameplay slot.
+bool LuaEngine::TagSysSave(const std::string &tag, TagAttrs &m) {
+    (void)tag;
+    (void)m;
+    SaveSystemData();
+    return true;
+}
+
+// [autosave allow=2] — the input-wait trigger. Core saves gameplay state to
+// the fixed __Autosave.dat slot once per input wait (not every frame). A host
+// without a configured save directory (headless/CLI) skips instead of writing
+// into an unknown location.
+void LuaEngine::MaybeAutosaveOnInputWait() {
+    if (autosave_allow_ != 2 || saving_) return;
+    if (save_dir_.empty()) {
+        if (!autosave_nodir_logged_) {
+            autosave_nodir_logged_ = true;
+            Log(kLogWarn, "autosave: no save directory configured; skipped");
+        }
+        return;
+    }
+    Log(kLogInfo, "[autosave] input wait -> __Autosave.dat");
+    if (!SaveSnapshot("__Autosave.dat"))
+        Log(kLogWarn, "[autosave] checkpoint save failed");
+}
+
+// [autosave allow=1] — save on engine exit. RequestExit is the exit path the
+// engine owns (the [exit] tag and e:exit()); a host that closes its window
+// without requesting exit must call this notification itself, since the
+// per-host lifecycle hooks are outside the engine bridge.
+void LuaEngine::MaybeAutosaveOnExit() {
+    MaybeAutosaveOnLifecycle("exit");
+}
+
+void LuaEngine::NotifyBackground() {
+    MaybeAutosaveOnLifecycle("background");
+}
+
+void LuaEngine::MaybeAutosaveOnLifecycle(const char *reason) {
+    if (autosave_allow_ != 1 || saving_) return;
+    if (save_dir_.empty()) return;
+    Log(kLogInfo, std::string("[autosave] ") + reason + " -> __Autosave.dat");
+    if (!SaveSnapshot("__Autosave.dat"))
+        Log(kLogWarn, std::string("[autosave] ") + reason + " save failed");
+}
+
+// [gotitle] — core re-runs the project's BOOT script after clearing the
+// gameplay scene/media. Compat has no separate title entry: RequestReset is
+// the existing "reboot the boot chain" signal the hosts already poll, so
+// gotitle reuses that lifecycle path. Unlike [reset] it does not force a
+// system-bank write first (core's gotitle does not save).
+bool LuaEngine::TagGoTitle(const std::string &tag, TagAttrs &m) {
+    (void)tag;
+    (void)m;
+    RequestReset();
+    return true;
+}
+
+// [caption data=...] — window title. Hosts have no title callback on the
+// engine bridge yet, so keep the latest requested title and log changes
+// instead of silently dropping the tag.
+bool LuaEngine::TagCaption(const std::string &tag, TagAttrs &m) {
+    (void)tag;
+    const auto it = m.find("data");
+    const std::string data = it == m.end() ? std::string() : it->second;
+    if (data != caption_) {
+        caption_ = data;
+        Log(kLogInfo, "caption: " + caption_);
+    }
+    return true;
+}
+
+// [mouse left= top= hide= autohide=] — core feeds the requested point into
+// the input snapshot synchronously (cursor-follow animations read it back
+// through e:getMousePoint()), so left/top update mouse_x_/mouse_y_ without
+// synthesising hover events. hide/autohide are recorded; this build has no
+// host cursor-visibility channel, so they are reported once and left to the
+// host.
+bool LuaEngine::TagMouse(const std::string &tag, TagAttrs &m) {
+    (void)tag;
+    auto number = [&](const char *name, double *out) {
+        const auto it = m.find(name);
+        if (it == m.end() || it->second.empty()) return false;
+        char *end = nullptr;
+        const double value = std::strtod(it->second.c_str(), &end);
+        if (end == it->second.c_str() || *end != '\0' || !std::isfinite(value))
+            return false;
+        *out = value;
+        return true;
+    };
+    double left = 0, top = 0;
+    if (number("left", &left)) mouse_x_ = static_cast<float>(left);
+    if (number("top", &top)) mouse_y_ = static_cast<float>(top);
+    if (const auto it = m.find("hide"); it != m.end()) {
+        mouse_hidden_ = std::atoi(it->second.c_str()) != 0 ? 1 : 0;
+        if (mouse_hidden_ && !mouse_hide_logged_) {
+            mouse_hide_logged_ = true;
+            Log(kLogInfo, "mouse: hide/autohide state is tracked; host cursor visibility is not controlled");
+        }
+    }
+    if (const auto it = m.find("autohide"); it != m.end()) {
+        mouse_autohide_ms_ = std::max(0, std::atoi(it->second.c_str()));
+        if (mouse_autohide_ms_ > 0 && !mouse_hide_logged_) {
+            mouse_hide_logged_ = true;
+            Log(kLogInfo, "mouse: hide/autohide state is tracked; host cursor visibility is not controlled");
+        }
+    }
+    return true;
+}
+
+// [file command=...] — core routes delete/copy/move through the save
+// directory. SavePath rejects absolute paths and ".." escapes, so a script
+// can never use this tag to touch files outside save_dir_. Unknown commands
+// (and the wasm_sync/clear_cache host features) are logged once each.
+bool LuaEngine::TagFile(const std::string &tag, TagAttrs &m) {
+    (void)tag;
+    auto attr = [&](const char *name) {
+        const auto it = m.find(name);
+        return it == m.end() ? std::string() : it->second;
+    };
+    const std::string command = attr("command");
+    if (command == "delete") {
+        const std::string target = attr("target");
+        if (target.empty()) {
+            Log(kLogWarn, "file: delete requires target=");
+            return true;
+        }
+        const std::string path = SavePath(save_dir_, target);
+        if (path.empty()) {
+            Log(kLogWarn, "file: delete rejected (outside save directory): " + target);
+            return true;
+        }
+        std::error_code error;
+        const bool removed = std::filesystem::remove(std::filesystem::u8path(path), error);
+        if (error) Log(kLogWarn, "file: delete failed " + target + ": " + error.message());
+        else Log(kLogInfo, "file: " + std::string(removed ? "deleted " : "not found ") + target);
+        return true;
+    }
+    if (command == "copy" || command == "move") {
+        const std::string src = attr("src"), dst = attr("dst");
+        if (src.empty() || dst.empty()) {
+            Log(kLogWarn, "file: " + command + " requires src= and dst=");
+            return true;
+        }
+        const std::string src_path = SavePath(save_dir_, src);
+        const std::string dst_path = SavePath(save_dir_, dst);
+        if (src_path.empty() || dst_path.empty()) {
+            Log(kLogWarn, "file: " + command + " rejected (outside save directory): " +
+                              src + " -> " + dst);
+            return true;
+        }
+        if (src_path == dst_path) return true;
+        std::error_code error;
+        std::filesystem::copy_file(std::filesystem::u8path(src_path),
+                                   std::filesystem::u8path(dst_path),
+                                   std::filesystem::copy_options::overwrite_existing, error);
+        if (error) {
+            Log(kLogWarn, "file: " + command + " failed " + src + " -> " + dst +
+                              ": " + error.message());
+            return true;
+        }
+        if (command == "move") {
+            std::error_code remove_error;
+            std::filesystem::remove(std::filesystem::u8path(src_path), remove_error);
+            if (remove_error)
+                Log(kLogWarn, "file: move copied but could not remove " + src +
+                                  ": " + remove_error.message());
+        }
+        Log(kLogInfo, "file: " + command + " " + src + " -> " + dst);
+        return true;
+    }
+    if (command == "clear_cache" || command == "wasm_sync") {
+        if (file_warned_.insert(command).second)
+            Log(kLogInfo, "file: " + command + " has no host implementation in this build; ignored");
+        return true;
+    }
+    if (file_warned_.insert(command).second)
+        Log(kLogWarn, "file: unsupported command: " + command);
+    return true;
+}
+
 bool LuaEngine::TagLoad(const std::string &tag, TagAttrs &m) {
     if (m.count("file")) return LoadSnapshot(m.at("file"));
     return true;
@@ -210,6 +393,17 @@ bool LuaEngine::TagWt(const std::string &tag, TagAttrs &m) {
     if (!compositor_) return false;
     const double pending = compositor_->PendingBlockingAnimationMs(NowMs());
     if (pending > 1) SetTimedWait(static_cast<int>(std::min(pending, 2147483647.0)));
+    return true;
+}
+
+// Recognized platform/legacy no-ops that have no host surface in this build:
+// [slider] is core's LegacyNoopHandler, [statusbar] only toggles the mobile
+// status bar. Log the first occurrence of each so they stay auditable instead
+// of silently disappearing.
+bool LuaEngine::TagPlatformNoOp(const std::string &tag, TagAttrs &m) {
+    (void)m;
+    if (platform_noop_logged_.insert(tag).second)
+        Log(kLogInfo, "tag " + tag + ": recognized no-op in this build");
     return true;
 }
 

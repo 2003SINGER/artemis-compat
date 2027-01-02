@@ -6,6 +6,7 @@
 // mirrors the ini DEBUG_MODE / DEBUG_LEVEL globals.
 #include "script/lua_engine.h"
 #include "render/compositor.h"
+#include "audio/audio_channels.h"
 #include "log/logger.h"
 #include "util/save_storage.h"
 #include <cmath>
@@ -174,6 +175,54 @@ bool LuaEngine::TagVarRaw(lua_State *L) {
                 }
             }
             SetPseudoArray(name, tags);
+        } else if (S == "get_sound_info") {
+            // Core var/get_sound_info.md shape. The snapshot is the channels'
+            // current target values (not mid-fade interpolation); gain is the
+            // effective target after e:set*Volume scaling, pan is -1000..1000.
+            const std::string nm(name);
+            if (!sounds_) {
+                // No audio host: core's conservative fallback ("nothing is
+                // playing") is a bare 0 at the requested name.
+                vars_[nm] = "0";
+            } else {
+                const std::string id = rfield("id");
+                if (!id.empty()) {
+                    AudioChannels::ChannelSnapshot snap;
+                    // BGM is not part of the non-BGM channel query space.
+                    if (id != "bgm" && sounds_->SnapshotChannel(id, snap)) {
+                        vars_[nm + ".playing"] = "1";
+                        vars_[nm + ".gain"] = std::to_string(snap.gain);
+                        vars_[nm + ".pan"] = std::to_string(snap.pan);
+                    } else {
+                        // Documented absent-id shape: only name.playing=0.
+                        vars_[nm + ".playing"] = "0";
+                    }
+                } else {
+                    AudioChannels::ChannelSnapshot bgm;
+                    if (sounds_->SnapshotChannel("bgm", bgm)) {
+                        vars_[nm + ".playing"] = "1";
+                        vars_[nm + ".gain"] = std::to_string(bgm.gain);
+                        vars_[nm + ".pan"] = std::to_string(bgm.pan);
+                    } else {
+                        // BGM stopped/missing: playing=0, gain=1000, pan=0.
+                        vars_[nm + ".playing"] = "0";
+                        vars_[nm + ".gain"] = "1000";
+                        vars_[nm + ".pan"] = "0";
+                    }
+                    int index = 0;
+                    for (const auto &ch : sounds_->ActiveChannels()) {
+                        if (ch.channel == "bgm") continue;
+                        const std::string prefix =
+                            nm + "." + std::to_string(index);
+                        vars_[prefix + ".id"] = ch.channel;
+                        vars_[prefix + ".playing"] = "1";
+                        vars_[prefix + ".gain"] = std::to_string(ch.gain);
+                        vars_[prefix + ".pan"] = std::to_string(ch.pan);
+                        ++index;
+                    }
+                    vars_[nm + ".size"] = std::to_string(index);
+                }
+            }
         } else if (S == "get_message_layer_width" ||
                    S == "get_message_layer_height" ||
                    S == "get_message_layer_line_width") {
@@ -298,6 +347,21 @@ bool LuaEngine::TagDebugRaw(lua_State *L) {
     lua_pop(L, 2);
     Log(kLogInfo, "debug tag: mode=" + std::to_string(debug_mode_) +
                       " level=" + std::to_string(debug_level_));
+    return true;
+}
+
+// [debugprint level=N data=...] — core gates script diagnostics on the
+// [debug] configuration (mode != 0 and level <= configured level) and logs
+// the payload at info level. With the default mode 0 nothing is emitted;
+// the tag is still consumed so it never becomes an unknown-native-tag WARN.
+bool LuaEngine::TagDebugPrint(const std::string &tag, TagAttrs &m) {
+    (void)tag;
+    int level = 0;
+    if (const auto it = m.find("level"); it != m.end())
+        level = std::atoi(it->second.c_str());
+    const std::string data = m.count("data") ? m.at("data") : std::string();
+    if (debug_mode_ != 0 && level <= debug_level_)
+        Log(kLogInfo, "[debugprint] " + data);
     return true;
 }
 

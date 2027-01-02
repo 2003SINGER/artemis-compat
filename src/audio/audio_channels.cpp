@@ -1,6 +1,7 @@
 #include "audio/audio_channels.h"
 #include <algorithm>
 #include <cmath>
+#include <utility>
 
 namespace artc {
 
@@ -85,6 +86,15 @@ bool AudioChannels::SnapshotChannel(const std::string& channel,
     out.gain = std::clamp(static_cast<int>(std::lround(voice->second.gain.to)), 0, 1000);
     out.pan = std::clamp(static_cast<int>(std::lround(voice->second.pan.to)), -1000, 1000);
     return !out.file.empty();
+}
+
+std::vector<AudioChannels::ChannelSnapshot> AudioChannels::ActiveChannels() const {
+    std::vector<ChannelSnapshot> out;
+    for (const auto& entry : current_) {
+        ChannelSnapshot snapshot;
+        if (SnapshotChannel(entry.first, snapshot)) out.push_back(std::move(snapshot));
+    }
+    return out;
 }
 
 void AudioChannels::Update(double now) {

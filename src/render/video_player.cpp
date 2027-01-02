@@ -13,7 +13,7 @@ bool VideoPlayer::Start(VideoDecoder::Bytes bytes, const std::string& layer, boo
     if(!decoder_.Open(std::move(bytes)) || !decoder_.Next(next_)) return false;
     layer_=layer; audio_key_="movie:"+layer;
     loop_=loop; fullscreen_=fullscreen; started_ms_=now_ms; cycle_ms_=elapsed_ms_=0;
-    next_valid_=active_=true;
+    next_valid_=active_=true; finished_=false;
     end_ms_=std::max(decoder_.DurationMs(),next_.pts_ms+next_.duration_ms);
     if(fullscreen_) {
         const uint8_t black[]={0,0,0,255};
@@ -62,7 +62,12 @@ void VideoPlayer::Update(double now_ms) {
             cycle_ms_=end_ms_;
             next_valid_=true;
             end_ms_=cycle_ms_+std::max(decoder_.DurationMs(),next_.pts_ms+next_.duration_ms);
-        } else if(!audio_playing) Stop();
+        } else if(!audio_playing) {
+            // Natural end of a non-loop video. A loop whose decoder cannot
+            // rewind also stops here, but it is not a completion event.
+            if(!loop_) finished_=true;
+            Stop();
+        }
     }
 }
 

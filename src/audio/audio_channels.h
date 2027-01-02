@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <map>
 #include <string>
+#include <vector>
 
 namespace artc {
 
@@ -30,6 +31,10 @@ public:
     };
     bool SnapshotChannel(const std::string& channel,
                          ChannelSnapshot& out) const;
+    // All currently audible non-BGM channels as target snapshots, ordered by
+    // logical channel id (std::map order). Stable for get_sound_info's
+    // pseudo-array; BGM is queried separately through SnapshotChannel("bgm").
+    std::vector<ChannelSnapshot> ActiveChannels() const;
     void Update(double now_ms);
     // Drop all channel state (the [alldelete] tag): stop nothing at the output
     // — the caller does Audio::StopAll — and forget voices/current files so

@@ -23,6 +23,7 @@
 #include <cstring>
 #include <cctype>
 #include <cstdint>
+#include <algorithm>
 #include <new>       // placement new for the E-mote proxy userdata
 #include <chrono>
 #include <cmath>
@@ -890,6 +891,13 @@ bool LuaEngine::Init(PackManager *packs, const Ini &systemIni,
         {"getFrameNumber", l_getFrameNumber},
         {"getTouchPoint", l_getTouchPoint},
         {"setFlickSensitivity", l_setFlickSensitivity},
+        // Core audio volume API (0..1, independent of the framework's s.*
+        // volume variables) and explicit quit request.
+        {"setMasterVolume", l_setMasterVolume},
+        {"setBgmVolume", l_setBgmVolume},
+        {"setSeVolume", l_setSeVolume},
+        {"setVoiceVolume", l_setVoiceVolume},
+        {"exit", l_exit},
         {"getScriptBlock", l_getScriptBlock},
         {"bindSurface", l_noop},
         {"clearSurfaceLoadQueue", l_noop},
@@ -899,6 +907,7 @@ bool LuaEngine::Init(PackManager *packs, const Ini &systemIni,
         // getfgfilepos → "pos,x,y[,w,h,frames,com]").
         {"unbindSurface", l_noop},
         {"loadPngComments", l_loadPngComments},
+        {"restoreFontCache", l_restoreFontCache},
         {"createEmoteLayer", l_createEmoteLayer},
         {"getEmoteLayer", l_getEmoteLayer},
         {"getEmoteVersion", l_getEmoteVersion},
@@ -1564,6 +1573,32 @@ void LuaEngine::DispatchFrameInput() {
     // Roles are sampled before any pointer/onpush callback can reconfigure
     // keyconfig during this frame's edge dispatch.
     const auto edge_roles = key_roles_;
+    // [exkey] waiting for specific button codes: only a matching key press
+    // releases the wait. The key is claimed by the wait (core KeyWait), so it
+    // is not also delivered as an advance/role edge this frame. A plain click
+    // does not satisfy a non-empty button list; wait_accept_input_ is false
+    // so AdvanceByInput leaves the wait untouched.
+    if (waiting_ && !key_wait_buttons_.empty()) {
+        bool pressed = false;
+        for (int key : key_wait_buttons_) {
+            if (key == 1) {
+                if (pending_click_ || input_.Query(1, InputState::Decide)) {
+                    pending_click_ = false;
+                    pressed = true;
+                    break;
+                }
+            } else if (input_.Query(key, InputState::Decide) ||
+                       input_.Query(key, InputState::DownEdge)) {
+                pressed = true;
+                break;
+            }
+        }
+        if (pressed) {
+            key_wait_buttons_.clear();
+            SetWaiting(false);
+            return;
+        }
+    }
     // A queued pointer tap is already a completed physical action. Layer hit
     // testing remains valid even when the script masks Decide to suppress the
     // separate CLICK key role (save/load screens use this while editing slots).
@@ -2150,7 +2185,12 @@ void LuaEngine::EvaluateSkipControl() {
     // end before the page's click wait ([link]...[/link][@]); keep the
     // protection sticky for the whole page until the wait is consumed.
     if (link_active_ || page_has_choice_) return;
-    if (!wait_accept_input_ || timed_wait_ || se_wait_ || !video_wait_.empty()) return;
+    // A click wait that only accepts a specific [exkey] button is not
+    // releasable by advance input, but skip mode still ends it (core treats
+    // KeyWait as a skippable input wait).
+    if ((!wait_accept_input_ && key_wait_buttons_.empty()) || timed_wait_ ||
+        se_wait_ || !video_wait_.empty())
+        return;
     if (control_skip_ || (command_skip_ && skip_allowed_)) {
         if (compositor_) compositor_->FinishText(NowMs());
         SetWaiting(false);
@@ -2187,6 +2227,9 @@ void LuaEngine::SetWaiting(bool w) {
         se_wait_ = false;
         timed_wait_ = false;
         transition_waiting_ = false;
+        // An exkey filter never outlives its wait; a plain click/advance
+        // release then works again for the next wait.
+        key_wait_buttons_.clear();
         page_has_text_ = false;
         page_has_gated_read_ = false;
         page_was_read_ = false;
@@ -2218,9 +2261,11 @@ void LuaEngine::AnnounceWaitState(bool in_wait) {
 
 LuaEngine::WaitState LuaEngine::SuspendWait() {
     WaitState state{waiting_, timed_wait_, wait_accept_input_, click_wait_announced_,
-                    se_wait_, transition_wait_, wait_se_key_, video_wait_, wait_until_, auto_timer_.Elapsed(NowMs())};
+                    se_wait_, transition_wait_, wait_se_key_, video_wait_, wait_until_, auto_timer_.Elapsed(NowMs()),
+                    key_wait_buttons_};
     waiting_ = timed_wait_ = se_wait_ = transition_wait_ = click_wait_announced_ = false;
     video_wait_.clear();
+    key_wait_buttons_.clear();
     auto_timer_.Reset();
     return state;
 }
@@ -2235,6 +2280,13 @@ void LuaEngine::RestoreWait(const WaitState& state) {
     wait_se_key_ = state.sound_key;
     video_wait_ = state.video_key;
     wait_until_ = state.deadline;
+    key_wait_buttons_ = state.key_wait;
+    // A checkpoint cannot carry the exkey button codes (its layout belongs to
+    // asb_parser). Restore such a wait as an ordinary advance wait instead of
+    // leaving an unreleasable one behind.
+    if (waiting_ && !timed_wait_ && !se_wait_ && !transition_wait_ &&
+        !wait_accept_input_ && key_wait_buttons_.empty() && video_wait_.empty())
+        wait_accept_input_ = true;
     auto_timer_.Restore(NowMs(), state.auto_elapsed);
 }
 
@@ -2319,8 +2371,56 @@ bool LuaEngine::IsWaiting() {
 void LuaEngine::UpdateVideos() {
     for(auto it=videos_.begin();it!=videos_.end();) {
         it->second->Update(NowMs());
-        if(!it->second->Active()) it=videos_.erase(it); else ++it;
+        if(!it->second->Active()) {
+            // Only a natural non-loop end sets Finished(); a skip click,
+            // replacement, [lydel] or engine teardown stops the player
+            // without firing setonvideofinish.
+            const bool finished=it->second->Finished();
+            const bool fullscreen=it->second->Fullscreen();
+            const std::string id=it->first;
+            it=videos_.erase(it);
+            if(finished) DispatchVideoFinish(fullscreen ? std::string() : id);
+        } else ++it;
     }
+}
+
+// setonvideofinish dispatch (core VideoFinishHandler): a per-layer handler
+// wins, otherwise a layer finish falls back to the global (fullscreen)
+// handler. "handler" names a Lua global fn(e, attrs) when one exists (the
+// framework callback convention); otherwise it is treated as core's in-place
+// handler tag name. file/label drive the runner's jump/call hooks, with
+// call=1 selecting Call and everything else Jump.
+bool LuaEngine::DispatchVideoFinish(const std::string &layer_id) {
+    if (!L_) return false;
+    auto it = videofinish_.find(layer_id);
+    if (!layer_id.empty() && it == videofinish_.end())
+        it = videofinish_.find("");
+    if (it == videofinish_.end()) return false;
+    const VideoFinishHandler handler = it->second; // callback may re-register
+    std::vector<std::pair<std::string, std::string>> attrs = handler.attrs;
+    if (!layer_id.empty()) {
+        bool replaced = false;
+        for (auto &kv : attrs)
+            if (kv.first == "id") { kv.second = layer_id; replaced = true; }
+        if (!replaced) attrs.emplace_back("id", layer_id);
+    }
+    if (!handler.handler.empty()) {
+        if (PushGlobalFn(handler.handler, true)) {
+            lua_pop(L_, 1); // PushGlobalFn left the function on the stack
+            CallEvent(handler.handler, attrs, false);
+        } else {
+            DispatchTag(handler.handler, attrs);
+        }
+    }
+    if (!handler.file.empty() || !handler.label.empty()) {
+        const std::string file = ResolvePackPath(handler.file);
+        if (handler.call) {
+            if (call_handler_) call_handler_(file, handler.label);
+        } else {
+            if (jump_handler_) jump_handler_(file, handler.label);
+        }
+    }
+    return true;
 }
 
 // E-mote layers never auto-expire (the model's base motion keeps animating);
@@ -2598,10 +2698,18 @@ bool LuaEngine::LoadSnapshot(const std::string& file) {
         // voice are script-owned and deliberately not persisted.
         if(checkpoint.audio.has_bgm && sounds_) {
             const auto& bgm=checkpoint.audio.bgm;
-            if(!sounds_->Play("bgm",bgm.file,bgm.loop,bgm.gain,0,NowMs(),false)) {
+            // The checkpoint stores the effective target gain of the saved
+            // session. Recover the unscaled script target so later volume
+            // setters rescale from the same base; default volumes (1.0) make
+            // this byte-identical to the legacy restore value.
+            const double mul=ChannelVolumeMultiplier("bgm");
+            const int saved=std::clamp(bgm.gain,0,1000);
+            const int base=mul>0.0 ? static_cast<int>(std::lround(saved/mul)) : saved;
+            if(!sounds_->Play("bgm",bgm.file,bgm.loop,ScaleGain(base,mul),0,NowMs(),false)) {
                 Log(kLogWarn,"load: BGM restore failed: "+bgm.file);
-            } else if(bgm.pan!=0) {
-                sounds_->Pan("bgm",bgm.pan,0,NowMs());
+            } else {
+                channel_base_gain_["bgm"]=base;
+                if(bgm.pan!=0) sounds_->Pan("bgm",bgm.pan,0,NowMs());
             }
         }
         if(have_handler && !CallEvent(handler->second,{{"file",file}},false)) return false;
@@ -2743,6 +2851,97 @@ int LuaEngine::l_setFlickSensitivity(lua_State *L) {
     if (self && lua_isnumber(L, 2))
         self->flick_sensitivity_ = static_cast<float>(lua_tonumber(L, 2));
     return 0;
+}
+
+// e:setMasterVolume(v) / setBgmVolume(v) / setSeVolume(v) / setVoiceVolume(v).
+// Core stores these as independent 0..1 group gains; a non-finite argument is
+// treated as silence so it can never poison a gain computation.
+int LuaEngine::l_setMasterVolume(lua_State *L) {
+    auto *self = Self(L);
+    if (self) self->SetAudioVolume(0, luaL_checknumber(L, 2));
+    return 0;
+}
+int LuaEngine::l_setBgmVolume(lua_State *L) {
+    auto *self = Self(L);
+    if (self) self->SetAudioVolume(1, luaL_checknumber(L, 2));
+    return 0;
+}
+int LuaEngine::l_setSeVolume(lua_State *L) {
+    auto *self = Self(L);
+    if (self) self->SetAudioVolume(2, luaL_checknumber(L, 2));
+    return 0;
+}
+int LuaEngine::l_setVoiceVolume(lua_State *L) {
+    auto *self = Self(L);
+    if (self) self->SetAudioVolume(3, luaL_checknumber(L, 2));
+    return 0;
+}
+
+// e:exit() — the Lua-facing spelling of the [exit] tag. The host loop already
+// polls ConsumeExitRequest, so this is the same safe quit path.
+int LuaEngine::l_exit(lua_State *L) {
+    auto *self = Self(L);
+    if (self) self->RequestExit();
+    return 0;
+}
+
+// e:restoreFontCache(path) — drop the compositor's glyph atlas/pages and
+// cached font faces (glyph quads/layouts referencing them are cleared too).
+// The path is diagnostic only in compat; without a compositor there is no
+// cache to invalidate and the request is logged once per path instead.
+int LuaEngine::l_restoreFontCache(lua_State *L) {
+    auto *self = Self(L);
+    if (!self) return 0;
+    const char *path = luaL_optstring(L, 2, "");
+    const std::string requested = path ? path : "";
+    if (self->compositor_) {
+        self->compositor_->InvalidateFontCache();
+        if (self->restore_font_cache_logged_.insert(requested).second)
+            Log(kLogInfo, "restoreFontCache: invalidated font/glyph cache (" +
+                              requested + ")");
+    } else if (self->restore_font_cache_logged_.insert(requested).second) {
+        Log(kLogInfo, "restoreFontCache: requested " + requested +
+                          " (no compositor attached; nothing to invalidate)");
+    }
+    return 0;
+}
+
+void LuaEngine::SetAudioVolume(int kind, double value) {
+    if (!std::isfinite(value)) value = 0.0;
+    value = std::clamp(value, 0.0, 1.0);
+    double *slot = kind == 0 ? &master_volume_
+                  : kind == 1 ? &bgm_volume_
+                  : kind == 2 ? &se_volume_
+                              : &voice_volume_;
+    if (*slot == value) return;
+    *slot = value;
+    ReapplyChannelVolumes();
+}
+
+double LuaEngine::ChannelVolumeMultiplier(const std::string &channel) const {
+    // "bgm" is the BGM channel in this engine even when a tag names it
+    // explicitly; every other logical channel is SE unless the latest
+    // playback tag classified it as voice (voice/voplay/vbplay).
+    if (channel == "bgm") return master_volume_ * bgm_volume_;
+    const auto it = voice_channels_.find(channel);
+    const bool voice = it != voice_channels_.end() && it->second;
+    return master_volume_ * (voice ? voice_volume_ : se_volume_);
+}
+
+int LuaEngine::ScaleGain(int gain, double multiplier) const {
+    const long scaled = std::lround(static_cast<double>(gain) * multiplier);
+    return static_cast<int>(std::clamp<long>(scaled, 0, 1000));
+}
+
+void LuaEngine::ReapplyChannelVolumes() {
+    if (!sounds_) return;
+    const double now = NowMs();
+    for (const auto &kv : channel_base_gain_) {
+        if (!sounds_->IsPlaying(kv.first)) continue;
+        sounds_->Fade(kv.first,
+                      ScaleGain(kv.second, ChannelVolumeMultiplier(kv.first)),
+                      0, now);
+    }
 }
 
 // e:getScriptBlock() — describes the running script block. The framework uses
@@ -3142,13 +3341,18 @@ bool LuaEngine::DispatchTag(const std::string &tag,
     for (const auto &kv : attrs) {
         lua_pushlstring(L_, kv.first.c_str(), kv.first.size());
         lua_pushlstring(L_, kv.second.c_str(), kv.second.size());
-        lua_settable(L_, -3);
+    lua_settable(L_, -3);
     }
+    // l_tag consumes this marker; clear it afterwards too so a malformed
+    // bridge call that never reaches l_tag cannot suppress the next Lua tag.
+    dispatch_tag_pending_ = true;
     if (PCallTraceback(L_, 2, 0) != 0) {
+        dispatch_tag_pending_ = false;
         Log(kLogError, "tag dispatch " + tag + ": " + lua_tostring(L_, -1));
         lua_pop(L_, 1);
         return false;
     }
+    dispatch_tag_pending_ = false;
     lua_pop(L_, 1);                    // pop the e table
     return true;
 }

@@ -2580,6 +2580,376 @@ int main(int argc, char** argv) {
               "compiled ASB native nodes map to source positions; labels and IET are skipped");
         std::filesystem::remove_all(slot_dir);
     }
+    // ---- native tag/event coverage + Lua audio API -----------------------
+    {
+        // e:setMasterVolume/setBgmVolume/setSeVolume/setVoiceVolume,
+        // var system=get_sound_info, e:exit, and their interaction with the
+        // existing splay/seplay/voice/sfade paths.
+        Output api_out;
+        artc::AudioChannels api_sounds(api_out);
+        artc::LuaEngine api;
+        Check(api.Init(&packs, ini, "android", 1280, 720, nullptr, nullptr, &api_sounds),
+              "init audio API engine");
+        Check(api.DoString(R"LUA(
+            -- BGM absent: playing=0, gain=1000, pan=0; no SE channels.
+            e:tag{'var', name='t.snd', system='get_sound_info'}
+            assert(e:var('t.snd.playing')=='0' and e:var('t.snd.gain')=='1000'
+                   and e:var('t.snd.pan')=='0' and e:var('t.snd.size')=='0')
+            -- Defaults (all volumes 1.0) must leave script gains unchanged.
+            e:tag{'splay', file='bgm.ogg', gain='800', loop='1'}
+            e:tag{'seplay', id='2', file='se.ogg', gain='1000', pan='-500'}
+            e:tag{'voice', id='3', file='voice.ogg', gain='600', pan='250'}
+            e:tag{'var', name='t.snd', system='get_sound_info'}
+            assert(e:var('t.snd.playing')=='1' and e:var('t.snd.gain')=='800'
+                   and e:var('t.snd.pan')=='0', 'bgm top level')
+            assert(e:var('t.snd.size')=='2', 'two non-BGM channels')
+            assert(e:var('t.snd.0.id')=='2' and e:var('t.snd.0.playing')=='1'
+                   and e:var('t.snd.0.gain')=='1000' and e:var('t.snd.0.pan')=='-500')
+            assert(e:var('t.snd.1.id')=='3' and e:var('t.snd.1.playing')=='1'
+                   and e:var('t.snd.1.gain')=='600' and e:var('t.snd.1.pan')=='250')
+            -- id query: only that non-BGM channel.
+            e:tag{'var', name='t.one', system='get_sound_info', id='3'}
+            assert(e:var('t.one.playing')=='1' and e:var('t.one.gain')=='600'
+                   and e:var('t.one.pan')=='250')
+            -- Absent id: only name.playing=0 is written.
+            e:tag{'var', name='t.none', system='get_sound_info', id='nope'}
+            assert(e:var('t.none.playing')=='0' and e:var('t.none.gain')==''
+                   and e:var('t.none.pan')=='')
+            -- id=bgm is not in the non-BGM query space.
+            e:tag{'var', name='t.bgmq', system='get_sound_info', id='bgm'}
+            assert(e:var('t.bgmq.playing')=='0' and e:var('t.bgmq.gain')=='')
+        )LUA", "get_sound_info shape"), "get_sound_info reports BGM and sorted non-BGM channel pseudo-array");
+        Check(api_out.File("bgm.ogg").gain == 800 && api_out.File("se.ogg").gain == 1000 &&
+              api_out.File("voice.ogg").gain == 600,
+              "default volume state leaves existing script gains untouched");
+        Check(api.DoString(R"LUA(
+            -- master*bgm, master*se, master*voice at the tag boundary.
+            e:tag{'sstop', time='0'}; e:tag{'sestop', id='2', time='0'}; e:tag{'vstop', id='3', time='0'}
+            e:setMasterVolume(0.5); e:setBgmVolume(0.5); e:setSeVolume(1.0); e:setVoiceVolume(1.0)
+            e:tag{'splay', file='scaled_bgm.ogg', gain='1000', loop='1'}
+            e:tag{'seplay', id='20', file='scaled_se.ogg', gain='1000'}
+            e:tag{'voice', id='30', file='scaled_voice.ogg', gain='1000'}
+            e:tag{'var', name='t.scaled', system='get_sound_info'}
+            assert(e:var('t.scaled.gain')=='250' and e:var('t.scaled.size')=='2',
+                   'get_sound_info reports the scaled target gain')
+            e:setVoiceVolume(0.25) -- retarget the already playing voice track
+            e:tag{'sfade', gain='800', time='0'} -- sfade target goes through master*bgm
+        )LUA", "volume scaling"), "volume setters clamp to 0..1 and scale BGM/SE/voice targets");
+        Check(api_out.File("scaled_bgm.ogg").gain == 200 && api_out.File("scaled_se.ogg").gain == 500 &&
+              api_out.File("scaled_voice.ogg").gain == 125 && api_out.File("scaled_voice.ogg").pan == 0,
+              "sfade target scales by master*bgm and a voice-volume change retargets current playback");
+        Check(api.DoString("e:setMasterVolume(1); e:setBgmVolume(1); e:setSeVolume(1); e:setVoiceVolume(1)",
+                           "restore volumes"), "restore volume state");
+        Check(api_out.File("scaled_bgm.ogg").gain == 800 && api_out.File("scaled_se.ogg").gain == 1000 &&
+              api_out.File("scaled_voice.ogg").gain == 1000,
+              "returning volumes to 1.0 restores current playback to the unscaled script gains");
+        Check(api.DoString("e:setMasterVolume(9); e:setBgmVolume(9); "
+                           "e:tag{'splay', file='clamp_bgm.ogg', gain='1000', loop='1'}",
+                           "volume clamp high"), "set high volumes");
+        Check(api_out.File("clamp_bgm.ogg").gain == 1000,
+              "volume setters clamp above 1.0 instead of amplifying");
+        Check(api.DoString("e:setMasterVolume(-2); "
+                           "e:tag{'splay', file='mute_bgm.ogg', gain='1000', loop='1'}",
+                           "volume clamp low"), "set negative master volume");
+        Check(api_out.File("mute_bgm.ogg").gain == 0,
+              "volume setters clamp below 0.0 to silence");
+        Check(api.DoString("e:setMasterVolume(1); e:setBgmVolume(1); "
+                           "e:tag{'splay', file='restored_bgm.ogg', gain='333', loop='1'}",
+                           "volume restore"), "restore default volume");
+        Check(api_out.File("restored_bgm.ogg").gain == 333,
+              "default volume state is identity for the script gain");
+        Check(api.DoString("e:exit()", "e:exit"), "e:exit is callable");
+        Check(api.ConsumeExitRequest() && !api.ConsumeExitRequest(),
+              "e:exit requests host quit exactly once through the existing exit flag");
+
+        // tag/event coverage: syssave, autosave, exkey, wt0, gotitle, video
+        // finish registration/dispatch and the unknown-tag audit.
+        const auto api_root = std::filesystem::temp_directory_path() /
+            ("artemis-tagapi-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        std::filesystem::create_directories(api_root);
+        artc::LuaEngine tags;
+        tags.SetSaveDir(api_root.string());
+        Check(tags.Init(&packs, ini, "android", 1280, 720), "init tag/event engine");
+        Check(tags.DoString("e:tag{'var', name='c.saved', data='yes'}; e:tag{'syssave'}",
+                            "syssave tag"), "syssave persists the system bank");
+        Check(std::filesystem::exists(api_root / "system.dat"), "syssave writes system.dat");
+        {
+            artc::LuaEngine reloaded;
+            reloaded.SetSaveDir(api_root.string());
+            Check(reloaded.Init(&packs, ini, "android", 1280, 720), "init reloaded system bank engine");
+            Check(reloaded.DoString("assert(e:var('c.saved')=='yes')", "syssave reload"),
+                  "syssave variables are restored by a fresh engine");
+        }
+        // [autosave] is inactive until the script sends the tag.
+        Check(tags.DoString("e:tag{'@'}", "default click wait"), "plain click wait");
+        Check(tags.HasWaitState() && !std::filesystem::exists(api_root / "__Autosave.dat"),
+              "autosave stays off without the tag");
+        tags.SetWaiting(false);
+        // allow=1 records state but has no click-wait trigger in compat.
+        Check(tags.DoString("e:tag{'autosave', allow='1'}; e:tag{'@'}", "autosave allow=1"),
+              "autosave allow=1 click wait");
+        Check(tags.HasWaitState() && !std::filesystem::exists(api_root / "__Autosave.dat"),
+              "autosave allow=1 does not save at an input wait");
+        tags.SetWaiting(false);
+        // allow=1 also saves when the host reports a background transition.
+        tags.NotifyBackground();
+        Check(std::filesystem::exists(api_root / "__Autosave.dat"),
+              "autosave allow=1 writes __Autosave.dat on the background lifecycle hook");
+        std::filesystem::remove(api_root / "__Autosave.dat");
+        // allow=1 saves when the script requests exit (core notify_lifecycle(0)).
+        Check(tags.DoString("e:exit()", "autosave allow=1 exit"), "e:exit with autosave allow=1");
+        Check(tags.ConsumeExitRequest() && std::filesystem::exists(api_root / "__Autosave.dat"),
+              "autosave allow=1 writes __Autosave.dat on the engine exit path");
+        std::filesystem::remove(api_root / "__Autosave.dat");
+        // allow=2 saves once when the input wait is established.
+        Check(tags.DoString("e:tag{'autosave', allow='2'}; e:tag{'@'}", "autosave allow=2"),
+              "autosave allow=2 click wait");
+        Check(tags.HasWaitState() && std::filesystem::exists(api_root / "__Autosave.dat"),
+              "autosave allow=2 writes __Autosave.dat at a click wait and preserves the wait");
+        tags.SetWaiting(false);
+        // wt0 is a click wait (core Generic0) and shares the same trigger.
+        std::filesystem::remove(api_root / "__Autosave.dat");
+        Check(tags.DoString("e:tag{'wt0'}", "wt0 wait"), "wt0 establishes a click wait");
+        Check(tags.HasWaitState() && std::filesystem::exists(api_root / "__Autosave.dat"),
+              "wt0 is a click wait and triggers autosave allow=2");
+        tags.SetWaiting(false);
+        std::filesystem::remove(api_root / "__Autosave.dat");
+        Check(tags.DoString("e:tag{'autosave', allow='0'}; e:tag{'@'}", "autosave disabled"),
+              "autosave allow=0 click wait");
+        Check(tags.HasWaitState() && !std::filesystem::exists(api_root / "__Autosave.dat"),
+              "autosave allow=0 disables the input-wait save");
+        tags.SetWaiting(false);
+        // [exkey] with a button list: only the listed key releases it.
+        Check(tags.DoString("e:tag{'exkey', btn='13'}", "exkey btn"), "exkey with a button list waits");
+        Check(tags.HasWaitState(), "exkey sets a wait state");
+        tags.PushKeyDown(14);
+        tags.RunEnterFrame();
+        tags.EndFrame();
+        Check(tags.HasWaitState(), "exkey ignores an unlisted key");
+        tags.ClickAt(10, 10);
+        tags.RunEnterFrame();
+        tags.EndFrame();
+        Check(tags.HasWaitState(), "a plain click does not release a filtered exkey wait");
+        tags.PushKeyDown(13);
+        tags.RunEnterFrame();
+        tags.EndFrame();
+        Check(!tags.HasWaitState(), "the listed exkey button releases the wait");
+        tags.PushKeyUp(13);
+        // Numeric attribute spelling ([0]="13") must work like runner 0="13".
+        Check(tags.DoString("e:tag{'exkey', [0]='13'}", "exkey numeric attr"), "exkey numeric 0 attr");
+        Check(tags.HasWaitState(), "numeric exkey button list waits");
+        tags.PushKeyDown(13);
+        tags.RunEnterFrame();
+        tags.EndFrame();
+        Check(!tags.HasWaitState(), "numeric exkey button releases the wait");
+        tags.PushKeyUp(13);
+        // Empty list = ordinary advance wait.
+        Check(tags.DoString("e:tag{'exkey'}", "exkey empty"), "exkey without buttons");
+        tags.ClickAt(10, 10);
+        tags.RunEnterFrame();
+        tags.EndFrame();
+        Check(!tags.HasWaitState(), "exkey with no usable button behaves as a click wait");
+        // [gotitle] reuses the host-polled boot-chain reset signal.
+        Check(tags.DoString("e:tag{'gotitle'}", "gotitle tag"), "gotitle requests a reboot");
+        Check(tags.ConsumeResetRequest() && !tags.ConsumeResetRequest(),
+              "gotitle reuses RequestReset exactly once");
+        // setonvideofinish/delonvideofinish: layer handler with global fallback.
+        Check(tags.DoString(R"LUA(
+            vf_calls = 0
+            function on_video_finish(e, attrs)
+                vf_calls = vf_calls + 1
+                vf_last_id = attrs.id or 'none'
+            end
+            e:tag{'setonvideofinish', id='movie.layer', handler='on_video_finish'}
+        )LUA", "register layer video handler"), "register the per-layer video finish handler");
+        Check(tags.DispatchVideoFinish("movie.layer") && tags.DoString(
+                  "assert(vf_calls==1 and vf_last_id=='movie.layer')", "layer video handler"),
+              "a natural finish of the registered layer calls the Lua global handler(e, attrs)");
+        Check(!tags.DispatchVideoFinish("other.layer") &&
+                  tags.DoString("assert(vf_calls==1)", "no other-layer handler"),
+              "an unregistered layer does not fire another layer's handler");
+        Check(tags.DoString(R"LUA(
+            e:tag{'setonvideofinish', handler='on_video_finish'}
+            e:tag{'delonvideofinish', id='movie.layer'}
+        )LUA", "global video handler"), "register the global video finish handler");
+        Check(tags.DispatchVideoFinish("movie.layer") && tags.DoString(
+                  "assert(vf_calls==2 and vf_last_id=='movie.layer')", "global fallback handler"),
+              "a layer without its own handler falls back to the global handler");
+        Check(tags.DispatchVideoFinish("") && tags.DoString(
+                  "assert(vf_calls==3 and vf_last_id=='none')", "fullscreen video handler"),
+              "a fullscreen finish uses the global handler without a layer id");
+        Check(tags.DoString("e:tag{'delonvideofinish'}", "delete global video handler"),
+              "delonvideofinish clears the global handler");
+        Check(!tags.DispatchVideoFinish("") && !tags.DispatchVideoFinish("movie.layer") &&
+                  tags.DoString("assert(vf_calls==3)", "no handler after delonvideofinish"),
+              "delonvideofinish removes the handler");
+        // file/label dispatch uses the runner jump/call hooks with the call flag.
+        std::string jump_file, jump_label, call_file, call_label;
+        tags.SetJumpHandler([&](const std::string &f, const std::string &l) {
+            jump_file = f; jump_label = l;
+        });
+        tags.SetCallHandler([&](const std::string &f, const std::string &l) {
+            call_file = f; call_label = l;
+        });
+        Check(tags.DoString("e:tag{'setonvideofinish', id='vlayer', file='system/next.iet', label='after'}",
+                            "register jump video handler"), "register a file/label video handler");
+        Check(tags.DispatchVideoFinish("vlayer") && jump_file == "system/next.iet" &&
+                  jump_label == "after" && call_file.empty(),
+              "a video finish handler without call=1 uses the jump hook");
+        Check(tags.DoString("e:tag{'setonvideofinish', id='vlayer', file='system/next.iet', label='after', call='1'}",
+                            "register call video handler"), "register a call=1 video handler");
+        Check(tags.DispatchVideoFinish("vlayer") && call_file == "system/next.iet" &&
+                  call_label == "after" && jump_label == "after",
+              "a video finish handler with call=1 uses the call hook");
+        // Unknown native tags: one WARN per name; no false positives.
+        std::vector<std::string> audit_logs;
+        artc::SetLogSink([&](int level, const std::string &message) {
+            if (level == artc::kLogWarn) audit_logs.push_back(message);
+        });
+        Check(tags.DoString(R"LUA(
+            function yesno(e, attrs) yesno_seen = (yesno_seen or 0) + 1 end
+            e:setTagFilter({mycustom = function(e, attrs) end})
+            e:tag{'definitely_unknown_tag'}
+            e:tag{'definitely_unknown_tag'}
+            e:tag{'yesno'}
+            assert(yesno_seen == 1)
+            e:tag{'setoncustomthing', handler='calllua'}
+            e:tag{'deloncustomthing'}
+            e:tag{'mycustom'}
+            e:setTagFilter(nil)
+            e:tag{'/font'}
+            e:tag{'var', name='t.audit', data='1'}
+        )LUA", "unknown tag audit"), "unknown tags warn once; globals/prefix/filter tags are not reported");
+        int unknown_total = 0, unknown_probe = 0;
+        for (const auto &message : audit_logs) {
+            if (message.rfind("unknown native tag: ", 0) == 0) {
+                ++unknown_total;
+                if (message == "unknown native tag: definitely_unknown_tag") ++unknown_probe;
+            }
+        }
+        artc::SetLogSink({});
+        Check(unknown_total == 1 && unknown_probe == 1,
+              "unknown native tag WARN is emitted once per name and skips globals, seton*/delon* and filter handlers");
+        // slider/statusbar are recognized no-ops logged once each.
+        std::vector<std::string> noop_logs;
+        artc::SetLogSink([&](int, const std::string &message) { noop_logs.push_back(message); });
+        Check(tags.DoString("e:tag{'slider'}; e:tag{'slider'}; e:tag{'statusbar'}; e:tag{'statusbar'}",
+                            "platform no-op tags"), "slider/statusbar are accepted no-ops");
+        artc::SetLogSink({});
+        int slider_logs = 0, statusbar_logs = 0;
+        for (const auto &message : noop_logs) {
+            if (message == "tag slider: recognized no-op in this build") ++slider_logs;
+            if (message == "tag statusbar: recognized no-op in this build") ++statusbar_logs;
+        }
+        Check(slider_logs == 1 && statusbar_logs == 1,
+              "slider and statusbar no-ops are logged exactly once per tag");
+        // Host-helper tags: mouse position, caption, debugprint gating, file
+        // operations bounded to the save directory, restoreFontCache logging.
+        const auto outside = api_root.parent_path() /
+            ("tagapi-outside-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".dat");
+        Check(artc::WriteSaveFile(outside.string(), {9, 8, 7}), "write traversal probe");
+        Check(artc::WriteSaveFile((api_root / "delme.dat").string(), {4, 5}), "write delete fixture");
+        Check(artc::WriteSaveFile((api_root / "src.dat").string(), {6, 7, 8}), "write copy fixture");
+        std::vector<std::string> helper_logs;
+        artc::SetLogSink([&](int, const std::string &message) { helper_logs.push_back(message); });
+        Check(tags.DoString(R"LUA(
+            -- [mouse] position is visible immediately through e:getMousePoint.
+            local p=e:getMousePoint(); assert(p.x==0 and p.y==0)
+            e:tag{'mouse', left='12.5', top='34'}
+            p=e:getMousePoint(); assert(p.x==12.5 and p.y==34)
+            e:tag{'mouse', hide='1'}; e:tag{'mouse', hide='1', autohide='500'}
+            e:tag{'caption', data='Window A'}
+            e:tag{'caption', data='Window A'}
+            e:tag{'caption', data='Window B'}
+            -- debugprint is gated exactly like core: mode!=0 and level<=configured.
+            e:tag{'debugprint', level='0', data='hidden'}
+            e:tag{'debug', mode='1', level='2'}
+            e:tag{'debugprint', level='1', data='shown'}
+            e:tag{'debugprint', level='3', data='filtered'}
+            e:tag{'debug', mode='0', level='0'}
+            e:tag{'file', command='delete', target='delme.dat'}
+            e:tag{'file', command='copy', src='src.dat', dst='copy.dat'}
+            e:tag{'file', command='move', src='copy.dat', dst='moved.dat'}
+            e:tag{'file', command='frobnicate', target='x'}
+            e:tag{'file', command='frobnicate', target='x'}
+            e:restoreFontCache('cache.bin')
+            e:restoreFontCache('cache.bin')
+        )LUA", "host helper tags"), "mouse/caption/debugprint/file/restoreFontCache tags run");
+        artc::SetLogSink({});
+        Check(!std::filesystem::exists(api_root / "delme.dat"), "file delete removes a save-directory file");
+        Check(!std::filesystem::exists(api_root / "copy.dat") &&
+                  std::filesystem::exists(api_root / "moved.dat"),
+              "file copy/move produce the destination and move removes the source");
+        std::vector<uint8_t> moved_bytes;
+        Check(artc::ReadSaveFile((api_root / "moved.dat").string(), moved_bytes) &&
+                  moved_bytes == std::vector<uint8_t>({6, 7, 8}),
+              "file copy/move preserve file contents");
+        Check(tags.DispatchTag("file", {{"command", "delete"},
+                                        {"target", "../" + outside.filename().string()}}) &&
+                  std::filesystem::exists(outside),
+              "file delete rejects a path traversal outside the save directory");
+        Check(std::filesystem::exists(outside), "outside file untouched by rejected delete");
+        int caption_a = 0, caption_b = 0, mouse_logs = 0, shown_logs = 0, hidden_logs = 0;
+        int filtered_logs = 0, file_unknown = 0, font_cache_logs = 0;
+        for (const auto &message : helper_logs) {
+            if (message == "caption: Window A") ++caption_a;
+            if (message == "caption: Window B") ++caption_b;
+            if (message == "mouse: hide/autohide state is tracked; host cursor visibility is not controlled") ++mouse_logs;
+            if (message == "[debugprint] shown") ++shown_logs;
+            if (message == "[debugprint] hidden") ++hidden_logs;
+            if (message == "[debugprint] filtered") ++filtered_logs;
+            if (message == "file: unsupported command: frobnicate") ++file_unknown;
+            if (message.rfind("restoreFontCache: requested cache.bin", 0) == 0) ++font_cache_logs;
+        }
+        Check(caption_a == 1 && caption_b == 1, "caption logs a changed title once and ignores an identical repeat");
+        Check(mouse_logs == 1, "mouse hide/autohide limitation is reported once");
+        Check(shown_logs == 1 && hidden_logs == 0 && filtered_logs == 0,
+              "debugprint obeys the [debug] mode/level gate (default mode emits nothing)");
+        Check(file_unknown == 1, "an unsupported file command WARNs once");
+        Check(font_cache_logs == 1, "restoreFontCache records each requested path once");
+        std::filesystem::remove(outside);
+        // ["/font"] is an alias of the existing font_close handler: the
+        // allfont message-tag view stops prepending the layer's font state.
+        {
+            artc::Compositor font_scene;
+            font_scene.Init(64, 64);
+            font_scene.SetPackManager(&fixture);
+            artc::LuaEngine font_engine;
+            Check(font_engine.Init(&fixture, ini, "android", 64, 64, &font_scene),
+                  "init /font alias engine");
+            Check(font_engine.DoString(R"LUA(
+                e:tag{'chgmsg', id='dlg'}
+                e:tag{'font', face='font.ttf', size='20', width='300'}
+                e:tag{'var', name='t.m1', system='get_message_tags', id='dlg', allfont='1'}
+                local before=tonumber(e:var('t.m1.size'))
+                e:tag{'/font'}
+                e:tag{'var', name='t.m2', system='get_message_tags', id='dlg', allfont='1'}
+                local after=tonumber(e:var('t.m2.size'))
+                assert(before==after+1, tostring(before)..' vs '..tostring(after))
+            )LUA", "/font alias"), "/font clears the current layer font state like font_close");
+            const auto font_revision = font_scene.Revision();
+            Check(font_engine.DoString("e:restoreFontCache('cache.bin'); e:restoreFontCache('cache.bin')",
+                                       "restoreFontCache with compositor"),
+                  "e:restoreFontCache is callable with a compositor");
+            Check(font_scene.Revision() != font_revision,
+                  "e:restoreFontCache invalidates the compositor font/glyph cache");
+            // Headless hosts have no rasterizer: width/line width are unset
+            // and height keeps the font-tag approximation for framework code
+            // such as uihelp_over's vertical centering.
+            Check(font_engine.DoString(R"LUA(
+                e:tag{'chgmsg', id='dlg'}
+                e:tag{'font', size='37', height='37'}
+                e:tag{'var', name='t.h', system='get_message_layer_height'}
+                e:tag{'var', name='t.w', system='get_message_layer_width'}
+                e:tag{'var', name='t.lw', system='get_message_layer_line_width'}
+                assert(tonumber(e:var('t.h'))==37, tostring(e:var('t.h')))
+                assert(tonumber(e:var('t.w'))==0, tostring(e:var('t.w')))
+                assert(tonumber(e:var('t.lw'))==0, tostring(e:var('t.lw')))
+            )LUA", "headless message metric fallback"),
+                  "headless metric queries fall back to the font-tag height and zero width/line width");
+        }
+        std::filesystem::remove_all(api_root);
+    }
     Check(e3_private_pass,"Pass private nonloop fades exactly 20 frames once, without finishing globals or loops");
     std::cout << "audio channels and wait regressions passed\n";
 }

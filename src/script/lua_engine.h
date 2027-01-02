@@ -96,6 +96,10 @@ public:
     // lifecycle audio mute (shell onPause/onResume hooks)
     void PauseAudio();
     void ResumeAudio();
+    // Host lifecycle notification for [autosave allow=1]: call when the app
+    // moves to the background. Saves __Autosave.dat once (core
+    // notify_lifecycle(1)); a no-op for every other allow value.
+    void NotifyBackground();
     // Freeze e:now() / timed [wait] so park/resume does not skip the
     // scene. wait_until_ is an absolute steady_clock deadline.
     void PauseClock();
@@ -186,6 +190,12 @@ public:
             e.mode_seq = ++lyevent_seq_;
         }
     }
+    // setonvideofinish/delonvideofinish by layer id ("" = fullscreen/global).
+    struct VideoFinishHandler {
+        std::string file, label, handler;
+        bool call = false;
+        std::vector<std::pair<std::string, std::string>> attrs;
+    };
 
     // A [stop]/[return] arriving as a tag (e.g. estag_call's final stop)
     // halts the native runner through this hook. The tag name ("stop" or
@@ -239,6 +249,10 @@ public:
         std::string sound_key, video_key;
         std::chrono::steady_clock::time_point deadline;
         double auto_elapsed;
+        // [exkey] button filter: empty for an ordinary advance/click wait.
+        // Not part of the checkpoint wait (asb_parser owns that layout); a
+        // restored key wait degrades to a normal advance wait.
+        std::set<int> key_wait;
     };
     WaitState SuspendWait();
     void RestoreWait(const WaitState& state);
@@ -254,7 +268,13 @@ public:
     }
     // [exit] tag = the framework's go_exit (title exit → dialog YES). The
     // host loop terminates the app once this is observed.
-    void RequestExit() { exit_requested_ = true; }
+    // With [autosave allow=1] the exit path saves __Autosave.dat first (core
+    // notify_lifecycle(0)); a host-side window close still needs to call the
+    // same hook itself.
+    void RequestExit() {
+        MaybeAutosaveOnExit();
+        exit_requested_ = true;
+    }
     bool ConsumeExitRequest() {
         const bool r = exit_requested_;
         exit_requested_ = false;
@@ -295,6 +315,10 @@ public:
     double NowMs() const;
     // KrKr2-Next: fire due setonsoundfinish callbacks (called per frame).
     void PollSoundFinish();
+    // Notify that a video layer finished naturally (non-loop playback reached
+    // its end). Layer video passes its layer id; fullscreen video passes "" to
+    // use the global handler. Stops/replacements must NOT call this.
+    bool DispatchVideoFinish(const std::string &layer_id);
 
 private:
     static int l_tag(lua_State *L);
@@ -328,6 +352,9 @@ private:
     bool TagKeyConfig(const std::string &tag, TagAttrs &m);
     bool TagAvoid(const std::string &tag, TagAttrs &m);
     bool TagClickWait(const std::string &tag, TagAttrs &m);
+    bool TagAutoSave(const std::string &tag, TagAttrs &m);
+    bool TagExkeyRaw(lua_State *L);
+    bool TagVideoFinish(const std::string &tag, TagAttrs &m);
     bool TagCallLua(const std::string &tag, TagAttrs &m);
     bool TagSetOnPush(const std::string &tag, TagAttrs &m);
     bool TagSoundFinish(const std::string &tag, TagAttrs &m);
@@ -344,6 +371,13 @@ private:
     bool TagTakeSs(const std::string &tag, TagAttrs &m);
     bool TagSaveSs(const std::string &tag, TagAttrs &m);
     bool TagWt(const std::string &tag, TagAttrs &m);
+    bool TagSysSave(const std::string &tag, TagAttrs &m);
+    bool TagGoTitle(const std::string &tag, TagAttrs &m);
+    bool TagPlatformNoOp(const std::string &tag, TagAttrs &m);
+    bool TagCaption(const std::string &tag, TagAttrs &m);
+    bool TagMouse(const std::string &tag, TagAttrs &m);
+    bool TagFile(const std::string &tag, TagAttrs &m);
+    bool TagDebugPrint(const std::string &tag, TagAttrs &m);
     bool TagNoOp(const std::string &tag, TagAttrs &m);
     // audio (lua_tags_audio.cpp)
     bool TagAudio(const std::string &tag, TagAttrs &m);
@@ -466,6 +500,13 @@ private:
     static int l_getFrameNumber(lua_State *L);
     static int l_getTouchPoint(lua_State *L);
     static int l_setFlickSensitivity(lua_State *L);
+    // e:setMasterVolume / setBgmVolume / setSeVolume / setVoiceVolume / exit
+    static int l_setMasterVolume(lua_State *L);
+    static int l_setBgmVolume(lua_State *L);
+    static int l_setSeVolume(lua_State *L);
+    static int l_setVoiceVolume(lua_State *L);
+    static int l_exit(lua_State *L);
+    static int l_restoreFontCache(lua_State *L);
     static int l_getScriptBlock(lua_State *L);
     static int l_lyevent(lua_State *L);
     bool PushGlobalFn(const std::string &fn, bool quiet);
@@ -479,6 +520,24 @@ private:
     static int l_allkeyoff(lua_State *L);
 
     static LuaEngine *Self(lua_State *L);
+
+    // ---- audio volume API + video-finish/unknown-tag audit helpers ----
+    // kind: 0 master, 1 bgm, 2 se, 3 voice. Values clamp to 0..1 like core.
+    void SetAudioVolume(int kind, double value);
+    // master * (bgm|se|voice) for a logical channel ("bgm" is always BGM;
+    // other channels follow the voice_channels_ classification).
+    double ChannelVolumeMultiplier(const std::string &channel) const;
+    int ScaleGain(int gain, double multiplier) const;
+    // Retarget currently playing channels after a volume setter changes.
+    void ReapplyChannelVolumes();
+    // [autosave allow=2] hook: save the __Autosave.dat checkpoint at input wait.
+    void MaybeAutosaveOnInputWait();
+    // [autosave allow=1] hook: save __Autosave.dat before the engine exits.
+    void MaybeAutosaveOnExit();
+    void MaybeAutosaveOnLifecycle(const char *reason);
+    void ReportUnknownTag(const std::string &tag);
+    // True when the framework tag-filter table registers a handler for tag.
+    bool TagFilterHandles(const std::string &tag);
 
     // Magic path registry (e:setMagicPath{"bg", "background"}): a pack path
     // starting with ":word/rest" resolves to "<registered>/rest" (official
@@ -590,6 +649,31 @@ private:
     // audio backend (splay/seplay/voplay) — non-owning (EngineContext owns)
     Audio *audio_ = nullptr;
     AudioChannels *sounds_ = nullptr;
+    // e:set*Volume API state, independent of the framework's s.* variables.
+    // Defaults keep every legacy gain byte-identical.
+    double master_volume_ = 1.0, bgm_volume_ = 1.0, se_volume_ = 1.0,
+           voice_volume_ = 1.0;
+    // Script-requested (unscaled) target gain per logical channel so a later
+    // volume change can retarget a track that is already playing.
+    std::map<std::string, int> channel_base_gain_;
+    // [autosave]: 0 disabled (startup default), 1 lifecycle, 2 input waits.
+    int autosave_allow_ = 0;
+    bool autosave_nodir_logged_ = false;
+    // [exkey] button filter; non-empty while waiting for those key codes.
+    std::set<int> key_wait_buttons_;
+    std::map<std::string, VideoFinishHandler> videofinish_;
+    std::set<std::string> unknown_tags_;          // unknown-tag WARN dedup
+    std::set<std::string> platform_noop_logged_;  // slider/statusbar log dedup
+    std::set<std::string> file_warned_;           // unsupported [file] command dedup
+    std::set<std::string> restore_font_cache_logged_;
+    std::string caption_;                         // [caption] last title
+    int mouse_hidden_ = 0;                        // [mouse hide=] state
+    int mouse_autohide_ms_ = 0;                    // [mouse autohide=] state
+    bool mouse_hide_logged_ = false;
+    // Set by DispatchTag while the runner feeds a tag into l_tag, consumed by
+    // the next l_tag call so a malformed bridge call cannot suppress the next
+    // Lua tag's audit. Unknown tags from either origin share unknown_tags_.
+    bool dispatch_tag_pending_ = false;
     std::map<std::string, std::unique_ptr<VideoPlayer>> videos_;
     // E-mote layers by id (e:createEmoteLayer); ticked every frame, never
     // auto-expired (the model's base motion keeps them animating).
