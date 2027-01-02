@@ -31,7 +31,7 @@ python3 tools/macos/portable.py "$ROOT" "$BUILD/artemis-mac" --id mygame --pack 
 可用 `--icon 图标.png` 指定本地图片。[构建器](tools/macos/portable.py) 会拒绝覆盖已有应用。启动器按自身位置找 `Game/<包名>` 和 `Save/`，自动创建存档目录。移动时保留原包旁的编号补丁和视频。应用采用本地签名，动态链接构建机的 FFmpeg，换 Mac 需核对 `otool -L` 显示的依赖。外层 `Patches/` 仍属设计方案。
 
 - 《野良与皇女与流浪猫之心 2》HARUKAZE 版使用 `root.pfs`。已验证片头、标题、Start、点击推进和中文对白。移动到带空格的中文路径后，重启成功读取 `Save/system.dat`。剧情存档跨端互读未验收。
-- Kissrim 使用 `Kissrim.pfs` 和原有 `.000`、`.040`。实验参数 `--scheduled-boot` 通过帧循环执行首个 IET，使初始化子程序先返回。`--zero-if-unset g.win32x64` 只在变量缺失时补零。两项默认关闭，可传给构建器或 Mac 宿主。此样本通过存档初始化后在认证脚本中请求退出，另有着色器编译报错，尚不可玩。X55 的 batch4 宿主与此构建有差异。
+- Kissrim 使用 `Kissrim.pfs` 和原有 `.000`、`.040`。实验参数 `--scheduled-boot` 通过帧循环执行首个 IET，使初始化子程序先返回。`--zero-if-unset g.win32x64` 只在变量缺失时补零。两项默认关闭，可传给构建器或 Mac 宿主。此样本通过存档初始化后在认证脚本中请求退出，尚不可玩。Mac 已实测加载 21 个 PC 效果文件，未验证全部效果的视觉一致性。X55 的 batch4 宿主与此构建有差异。
 
 
 ## 便携游戏目录

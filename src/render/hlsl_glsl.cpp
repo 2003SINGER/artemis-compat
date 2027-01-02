@@ -65,6 +65,35 @@ bool LooksLikeHlsl(const std::string &source) {
 std::string TranslateHlslToGlsl(const std::string &source) {
     std::string s = source;
 
+    // D3D effect files carry a vertex stage and technique as well. The layer
+    // renderer supplies its own vertex stage with both UV sets.
+    const std::regex effect(R"(\bvoid\s+ps\s*\(\s*float2\s+(\w+)\s*:\s*TEXCOORD0\s*,\s*float2\s+(\w+)\s*:\s*TEXCOORD1\s*,\s*out\s+float4\s+(\w+)\s*:\s*COLOR0?\s*\)\s*\{)");
+    std::smatch fx;
+    if (std::regex_search(s, fx, effect)) {
+        const auto vs = s.find("void vs(");
+        const auto technique = s.find("technique", fx.position());
+        if (vs < static_cast<size_t>(fx.position()) && technique != std::string::npos) {
+            std::string header = s.substr(0, vs);
+            header = std::regex_replace(header, std::regex(R"(\btexture\s+(\w+)\s*;)"),
+                                        "uniform sampler2D $1;");
+            header = std::regex_replace(header, std::regex(R"(\bsampler\s+\w+\s*=\s*sampler_state\s*\{[^}]*\}\s*;)"), "");
+            header = std::regex_replace(header, std::regex(R"((^|\n)[ \t]*(float[234]?)\s+(\w+)\s*;)"),
+                                        "$1uniform $2 $3;");
+            const size_t start = fx.position() + fx.length();
+            std::string body = s.substr(start, technique - start);
+            body = ReplaceWord(body, fx[3].str(), "gl_FragColor");
+            const std::regex binding(R"(\bsampler\s+(\w+)\s*=\s*sampler_state\s*\{\s*texture\s*=\s*<(\w+)>)");
+            for (std::sregex_iterator it(s.begin(), s.end(), binding), end; it != end; ++it)
+                body = ReplaceWord(body, (*it)[1].str(), (*it)[2].str());
+            // GLSL 1.20 requires matching operands in floating-point division.
+            body = std::regex_replace(body, std::regex(R"((\bfloat\s+\w+\s*=\s*\([^;]*\)\s*/\s*)([0-9]+)(\s*;))"),
+                                      "$1$2.0$3");
+            s = "precision mediump float;\nvarying vec2 resultCoord0;\nvarying vec2 resultCoord1;\n" +
+                header + "void main(){\nvec2 " + fx[1].str() + " = resultCoord0;\nvec2 " +
+                fx[2].str() + " = resultCoord1;\n" + body;
+        }
+    }
+
     // 1) `sampler2D name : register(s0);` -> `uniform sampler2D name;`
     s = std::regex_replace(
         s, std::regex(R"((\w+)\s+(\w+)\s*:\s*register\s*\(\s*\w+\s*\)\s*;)"),

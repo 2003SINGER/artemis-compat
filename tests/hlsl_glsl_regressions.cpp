@@ -51,6 +51,23 @@ void TestNonHlslUntouched() {
 int main() {
     TestTranslate();
     TestNonHlslUntouched();
+    const auto effect = artc::TranslateHlslToGlsl(R"(
+texture textureUser;
+sampler brush = sampler_state { texture = <textureUser>; };
+float intensity;
+void vs() {}
+void ps(float2 a : TEXCOORD0, float2 b : TEXCOORD1, out float4 col : COLOR0) {
+    float gain = (intensity + 1.0) / 2;
+    col = tex2D(brush, b) * gain;
+}
+technique example { pass paint {} }
+)");
+    Check(Has(effect, "uniform float intensity;"), "effect constant");
+    Check(Has(effect, "vec2 b = resultCoord1;"), "effect varying");
+    Check(Has(effect, "gl_FragColor = texture2D(textureUser, b)"), "sampler state and out");
+    Check(Has(effect, "/ 2.0;"), "float division");
+    Check(!Has(effect, "sampler_state") && !Has(effect, "technique") &&
+          !Has(effect, "void vs("), "remove non-fragment declarations");
     if (g_failures == 0) std::cout << "hlsl_glsl_regressions: ok\n";
     return g_failures == 0 ? 0 : 1;
 }
