@@ -384,9 +384,13 @@ a read-only symlink.
   verified with the recording-stub tests; real BGM continuity needs an
   Android/Apple/OHOS backend run. The successful X55 QSAVE also happened
   after BGM had stopped.
-- **X55 extra/`lyedit` probe:** a title-extra tap run reached the title
-  extra-button layer but the extra entry remained locked (`bt_extra` click
-  did not enter the extra scene) on the test save state, so the
-  ART-05 `extra/etc.lua` `lyedit mode="gray"` path was not revalidated on
-  real Mali. GLES synthetic mask/edit tests and headless pixel tests cover
-  the new semantics; real-device visual validation remains open.
+- **X55 extra/`lyedit` probe:** a title-extra tap run initially reached the
+  extra-button layer but the entry stayed locked. With a test-only title
+  overlay forcing `gscr.clearflag=true` (removed afterward; no game file
+  changed), `bt_extra` opened the real extra scene on X55 with 0 ERROR and 6
+  pre-existing warnings, loading `pc/uija/extra/*` assets. That scene is the
+  CG viewer; the `lyedit mode="gray"` tags live in `extra/etc.lua`'s movie
+  page, which was not reached by the available category buttons. No
+  `lyedit`/`lyc mask` tag was dispatched in this probe, so real-Mali pixel
+  validation of mask/edit remains open; GLES synthetic tests and headless
+  pixel tests cover the implemented semantics.
