@@ -489,3 +489,185 @@ limitation with real-audio measurements.
 - **X55 post-run state:** ES active, only `emulationstation` PID 2264, GPU
   governor `simple_ondemand`, `/dev/shm` empty, no residual `artc`/`parec`
   process, no test overlays under the v4 `ART-05/Patches` directory.
+
+---
+
+## Third integration round: audited tags/APIs, font/text, host VFS and
+## synthetic X55 BGM continuity (2027-01-02)
+
+**Code commits covered:** `0821377` (host VFS), `dc3a213` (per-face font
+cache, coverage glyph cache, real message metrics), `bacbff5` (audited native
+tags, Lua audio/engine APIs, unknown-tag audit), plus the documentation
+commit containing this section. No commercial resource, screenshot, script
+body or dialogue text was added to the repository.
+
+### Tag/API audit
+
+A read-only audit covered **17 unique readable packs** (20 parseable samples
+of the 21-row matrix; duplicated packages deduplicated), **3,533 unique
+scripts**: 811 `.lua`, 86 `.iet`, 306 `.txt`, 2,287 `.ast` (the modern main
+script format) and 43 decoded `.asb` files. `.ast`/`.txt`/`.asb` must be
+counted alongside `.iet`: counting only IET files misses the modern and
+legacy story paths. Observed 398,521 tag occurrences (368 names) and 15,790
+direct `e:*` calls (42 members). ART-04 volumes `.500`/`.721` lie outside the
+`.000–.063` auto-scan range, so its counts are a lower bound.
+
+Implemented from the frequency ranking:
+
+| Gap | Sample coverage | Compat behavior |
+|---|---|---|
+| `/font` | 60 / 15 packs | alias of existing `font_close` |
+| `mouse` | 82 / 16 | `left`/`top` update `getMousePoint` synchronously; `hide`/`autohide` state recorded, host cursor visibility still open |
+| `file` | 40 / 17 | `delete`/`copy`/`move` bounded to `save_dir`; traversal rejected; unsupported commands WARN once |
+| `caption` | 22 / 17 | latest title stored/logged; no host title callback yet |
+| `debugprint` | 519 / 3 | core debug-mode/level gate, emits debug payload |
+| `autosave` | 133 / 16 | `allow=0/1/2`; startup default 0; `allow=2` saves `__Autosave.dat` on `@`/`p`/`wt0`/`exkey` waits; `allow=1` on `e:exit`/`[exit]`/`NotifyBackground()` |
+| `syssave`, `wt0`, `gotitle`, `exkey` | 60 / 35 / 14 / 112 | system-bank save; Generic0 click wait; host reset/reboot signal; key-code wait (not checkpointed; degrades to advance wait) |
+| `setonvideofinish`/`delonvideofinish` | not observed | non-loop natural finish dispatch by layer/global; stop/replace/loop do not fire |
+| `slider`, `statusbar` | not observed | recognized, logged once as no-op |
+| `set*Volume`, `exit`, `restoreFontCache` | 0 / 0 / 14 | 0..1 target gains scaling play/fade and live target; exit request; font/glyph cache invalidation |
+| `get_sound_info` | framework query | BGM top-level + sorted non-BGM channel pseudo-array; target gain/pan |
+
+Confirmed false positives that were **not** added natively: `lyc2`
+(230/17 packs), `se_saveok`/`se_loadok`/`se_exitok` (framework `tags.*`),
+IET `yesno` (framework `tags.yesno` + tag filter), and `seton*/delon*`
+events already covered by the generic registry. `wt0` was *not* previously
+covered by `TagWt`; the new mapping is intentional.
+
+Unknown native tags are now reported **once per name** as
+`WARN unknown native tag: <name>` from both Lua `e:tag` and runner dispatch.
+Excluded from the warning: raw/exact handlers, `seton*/delon*` family, Lua
+global fallback and framework `e:setTagFilter` table handlers; `tag[trace]`
+remains the per-execution trace.
+
+Known gaps deliberately left for a later round: `yesno` native (Lua fallback
+would be pre-empted), `callnative`, `openbrowser`, `setLogFilter`,
+`callShellExecute`, `writeClipboard`, `setScriptStack`; `caption`/`mouse`
+host UI callbacks; `autosave allow=1` host window-close hook (the host must
+call `EngineContext::lua().NotifyBackground()`); `gotitle` reuses the host
+reset path (full media/scene cleanup is owned by host restart).
+
+### Font/text layout and coverage cache
+
+- `Compositor` caches font faces by resolved pack path; `LoadFont` switching
+  between cached faces no longer clears the glyph atlas. Missing
+  `-medium`/`_medium` faces fall back to `regular` then `bold`
+  (`FontFallbackCandidates` / `ResolveFontFacePath` pure helpers). The
+  requested face always wins when present; failed loads keep the active face.
+- `GlyphAtlas::Key` identity is now (face, glyph, scale, outline); fill and
+  outline colors are draw-time attributes. Atlas pages hold coverage only
+  (R=fill, G=outline/edge, A=fill+edge, B=0). The main shader tints glyph
+  batches via per-vertex fill/outline RGB; ordinary textures, meshes, masks
+  and the final scene composite keep the original formula.
+- `Compositor::TextMetricsForLayer` returns real width / height / last-line
+  width including outline padding. `get_message_layer_width/height/line_width`
+  return these on GL; headless hosts without a rasterizer return width=0,
+  line_width=0 and keep the font-tag height fallback for
+  `get_message_layer_height`.
+- `InvalidateFontCache()` (used by `e:restoreFontCache`) clears faces/atlas,
+  drops GL glyph pages and invalidates text layouts referencing them; face
+  ids stay monotonic. It is safe without a GL context and idempotent.
+- Regression evidence: `glyph_atlas_regressions` checks color-free cells,
+  recolor hits, face identity and A=R+G; `font_layout_regressions` checks
+  fallback candidates/resolution, face identity and invalid-cache contracts;
+  `font_style_regressions` checks real GL layout metrics and Lua
+  `get_message_layer_*` values; `compositor_regressions` was updated to
+  sample the actual outlined border pixel (`At(6,4)`) and passes, including
+  green-glyph rendering.
+
+### Host VFS
+
+- New `HostVfs` over ordered roots and optional callbacks; `FileProvider`
+  keeps legacy `openRead`/`list`/`read` and adds `stat`, `readRange`, `write`,
+  `deleteFile`.
+- `PackManager` resolves overlays (later wins) > pack chain (later wins) >
+  loose through one case-folded, path-safe namespace with lazy directory
+  indexes. `ReadRange`, `Stat`, `List`, `Write`, `Delete` are exposed;
+  overlays and packs are never writable, writes/deletes target only the base
+  loose root (or host write callbacks) and reject traversal.
+- `host_vfs_regressions` (synthetic fixtures) covers case-folded loose and
+  overlay lookup, precedence, origin consistency, merged directory listings,
+  range reads at non-zero offsets across the PF8 XOR phase, stat/mtime,
+  write/delete, read-only roots, symlink/permission skipping, legacy provider
+  compatibility and traversal rejection.
+
+### Build and test matrix (third round)
+
+| Target | Configuration | Result |
+|---|---|---|
+| WSL x86-64 headless | `ARTC_GRAPHICS_BACKEND=HEADLESS`, Release, tests+CLI | build OK; **43/43 ctest** |
+| WSL x86-64 SDL audio | `ARTC_GRAPHICS_BACKEND=HEADLESS -DARTC_AUDIO_BACKEND=SDL`, Release | build OK; **44/44 ctest** (dummy SDL) |
+| WSL x86-64 GLES | `ARTC_TEST_GLES=ON` (Mesa EGL/GLES 3.2), Release | focused `glyph_atlas_regressions`, `font_layout_regressions`, `font_style_regressions`, `compositor_regressions`, `alreadyread_regressions` pass; see limitation below |
+| WSL ARM64 GLES/SDL | cross build, `artc` target | build OK; sha256 `1741e739303bca58480e9647eff492dc57f426262ffe4933261a9c466a7b285c` |
+
+The full GLES ctest run still has unrelated/pre-existing failures under
+Mesa/llvmpipe: `runtime_regressions` stops at the headless-mock
+`homing parks the glyph...` assertion (real GL layout differs from the
+headless mock; a clean `d4e3bae` build fails the same point), and
+`compositor_index_regressions` / three `emote_*_regressions` targets create
+textures without an EGL context in that configuration. The focused font and
+compositor suites above pass on the real GLES context.
+
+### X55 synthetic OGG BGM acceptance (final binary)
+
+Independent root:
+`/storage/x55-port-tests/artemis-portable-20270102-synth-audio` (fully
+synthetic; separate from v3/v4 and formal saves). `Game/game.pfs` is 8,643
+bytes with only `system.ini`, `system/first.iet`, `sound/ogg/tone_a.ogg` and
+`sound/ogg/tone_b.ogg` (the two OGGs are the repository's synthetic tone
+fixtures). The script branches on `var system=file_exists` for
+`qsave_test.dat`: run 1 issues `splay(tone_a,loop=1,gain=1000)`, `sfade(200/500)`,
+`sxfade(tone_b,loop=1,gain=1000,time=700)`, `sfade(400/400)`, `save`,
+`sstop(400)`, `stop`; run 2 issues `load` and a long wait.
+
+Environment: X55 Wayland/SDL, `SDL_AUDIODRIVER=pulseaudio`, PulseAudio
+default-sink monitor capture at 48 kHz stereo s16le, dense `pactl`
+sink-inputs sampling. Raw PCM was deleted after numeric analysis.
+
+**Final binary** `artc-portable-arm64-synth` sha256
+`1741e739303bca58480e9647eff492dc57f426262ffe4933261a9c466a7b285c`
+(built from the three code commits above):
+
+| Observation | run 1 (QSAVE) | run 2 (QLOAD) |
+|---|---|---|
+| Frames / return code / duration | 650 / 0 / 15 s | 300 / 0 / 8 s |
+| Window found / peak RSS | yes / 66,260 KB | yes / 65,424 KB |
+| `audio: SDL play` count | 2 (`tone_a` vol=1000, `tone_b` vol=0 then fade) | 1 (`tone_b` vol=400) |
+| `SDL_OpenAudioDevice failed` / underrun | 0 / 0 | 0 / 0 |
+| Log ERROR / WARN | 0 / 0 | 0 / 0 |
+| Monitor capture | 573,440 frames = 11.95 s | 294,912 frames = 6.14 s |
+| Max 1 s RMS / peak | **1663.4 / 3038** | **780.3 / 1214** |
+| Non-zero 1 s windows | 5/11 | 2/6 |
+| Save result | `qsave_test.dat` 185 B sha256 `69c475c4b075f26942e8c03e01cfc0d24984deb10235dfbc92d75d8b41987fe0` | re-saved after load; same sha256 |
+
+- **sxfade**: both SDL flows succeeded. PulseAudio sink-inputs sampled two
+  artc streams concurrently (`#1713` and `#1724`, same pid `330510`,
+  `s16le 2ch 44100Hz`); `#1713` disappeared while `#1724` remained through
+  the `sfade(400)` hold and `sstop`. This is direct evidence of concurrent
+  crossfade on real PulseAudio (the WSL dummy driver allows only one device).
+- **BGM fade envelope**: run 1's 0.5 s windows go 798.5 (0.5–1.0 s) →
+  2043.4 → 1165.4 → 771.8 → 1910.7 → 1602.8 → 820.1 (3.5–4.0 s) → 801.3 →
+  284.9 → 0 from 5.0 s, matching `splay`/`sfade`/`sxfade`/`sstop`.
+- **QLOAD restore ordering**: run 2 log shows
+  `tag[trace]: load` → `audio: SDL play track:1 ... vol=400` →
+  `load: v2 checkpoint restored: qsave_test.dat layers=0`. The restored
+  steady-state RMS 780.3 / peak 1214 matches run 1's `tone_b` at gain 400
+  hold (peak 1214), proving the saved BGM target (`tone_b`, vol=400) was
+  restored before the checkpoint continuation, not a new default track.
+- Expected flow detail: the saved continuation resumes at the `[save]` tag,
+  so run 2 re-executes `save`, the following wait and `sstop`; the qsave
+  sha256 is unchanged across that re-save. Script `wait` states are not
+  replayed.
+- **End state**: `essway` active; only `emulationstation` PID 2264; GPU
+  governor `simple_ondemand` (`/sys/class/devfreq/fde60000.gpu/governor`);
+  `/dev/shm` empty; `pactl` sink-inputs only ES `#102`; no `artc`/`parec`
+  and no `/tmp/x55-synth*`; v4 `ART-05/Save` timestamps unchanged.
+
+Evidence is in
+`D:\desk\X55\aetherartemis-arm64-port-report\x55-tests\artemis-portable-20270102-synth-audio\`
+(`REPORT.md`, `final-log-synth-run1.log`, `final-log-synth-run2.log`,
+`final-summary-run1.txt`, `final-summary-run2.txt`, `final-run1-console.txt`,
+`final-run2-console.txt`, `final-endstate.txt`; the earlier v4-binary run is
+archived in `v4-before-integration/`). No raw game audio or commercial data
+is retained. Earlier v4 limitations (missing real game BGM assets) remain
+unchanged; this synthetic root closes the backend/BGM-restore gap only.
