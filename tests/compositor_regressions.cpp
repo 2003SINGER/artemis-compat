@@ -174,6 +174,46 @@ int main() {
         shaders.End(0,effect,ARTC_DEFAULT_FBO,false,1,{{"first",inputs[0]},{"second",inputs[1]}});
         pixel=Pixel();Check(abs(pixel[0]-64)<=1 && pixel[1]==0 && pixel[2]==255,"sampler array elements use distinct texture units");
         glDeleteTextures(2,inputs);
+
+        // Legacy D3D9 FX HLSL is normalized to ESSL and executes on the real
+        // GLES context: sampler_state aliases, globals as uniforms, array
+        // binding, the out COLOR0 entry and the prelude must all work.
+        const std::string legacy=R"(
+texture textureFore;
+sampler samplerFore = sampler_state { texture = <textureFore>; MinFilter = LINEAR; };
+float  alpha;
+float3 colorMultiply;
+float  red;
+float  weights[2];
+void vs(float4 position : POSITION, float2 texCoord0 : TEXCOORD0, out float4 resultPosition : POSITION)
+{
+    resultPosition = position;
+}
+void ps(float2 texCoord0 : TEXCOORD0, float2 texCoord1 : TEXCOORD1, out float4 result : COLOR0)
+{
+    float4 fore = tex2D(samplerFore, texCoord1);
+    result = fore;
+    result.rgb = fore.rgb * red + float3(weights[0], weights[1], 0.0);
+    result.a *= alpha;
+}
+technique technique0 { pass p0 { PixelShader = compile ps_3_0 ps(); } }
+)";
+        Check(shaders.Load("legacy_fx",legacy),"compile legacy D3D9 FX HLSL through the real GLES context");
+        artc::LayerEffect legacy_effect;
+        legacy_effect.Set({{"shader","legacy_fx"},{"red","0.5"},{"weights","0.25,0.125"},{"alpha","1"}});
+        glBindFramebuffer(GL_FRAMEBUFFER,ARTC_DEFAULT_FBO);glClearColor(0,0,1,1);glClear(GL_COLOR_BUFFER_BIT);
+        shaders.Begin(0,32,32,ARTC_DEFAULT_FBO,false);
+        glClearColor(0.5,0,0,0.5);glClear(GL_COLOR_BUFFER_BIT); // premultiplied red
+        Check(shaders.End(0,legacy_effect,ARTC_DEFAULT_FBO,false,1,{}),"execute translated legacy FX uniforms on GLES");
+        pixel=Pixel();
+        Check(abs(pixel[0]-96)<=2 && abs(pixel[1]-16)<=2 && abs(pixel[2]-128)<=2,
+              "legacy FX RGB, array weights and alpha match the built-in reference (not the fallback shader)");
+        // A malformed HLSL source must fail before GL compile and fall back.
+        Check(!shaders.Load("legacy_bad",R"(
+texture textureFore;
+sampler samplerFore = sampler_state { MinFilter = LINEAR; };
+void ps(float2 uv : TEXCOORD0, out float4 result : COLOR0) { result = tex2D(samplerFore, uv); }
+)"),"invalid legacy HLSL is rejected with a translation diagnostic");
         shaders.ReleaseGl();
     }
     artc::Compositor c; c.Init(32,32);

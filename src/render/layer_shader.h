@@ -66,7 +66,7 @@ private:
     std::map<std::string,Program> programs_;
     std::vector<Group> groups_;
     uint32_t copy_=0,builtin_=0,white_=0,coverage_=0;
-    uint32_t Compile(const std::string& source,bool wrap);
+    uint32_t Compile(const std::string& source,bool wrap,const std::string& shaderId={});
     bool Allocate(Group& group,int width,int height);
     void Quad(uint32_t program,const Surface& target,int width,int height,bool top_down);
 };
