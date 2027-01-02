@@ -248,6 +248,7 @@ public:
         float left = 0, top = 0;      // stored relative offsets
         float width = 0, height = 0;  // display size in stage units
         bool draggable = false;
+        bool visible = false;         // stored visibility (lyprop visible)
         bool has_dragarea = false;
         float drag_l = 0, drag_t = 0, drag_r = 0, drag_b = 0;
         float xscale = 100, yscale = 100;  // stored local scale, percent
@@ -274,6 +275,8 @@ public:
     // Monotonic count of SetText calls, used by the host to yield script
     // stepping after a heavy text update so per-glyph timing starts cleanly.
     uint64_t TextSerial() const { return text_serial_; }
+    // True when the host has a GL scene that Snapshot() can read back.
+    bool CanSnapshot() const { return gl_ready_; }
 
     // ---- KrKr2-Next: tweens ([lytween]) and transitions ([trans]) ----
     // Time base: milliseconds on a monotonic clock supplied by the host
@@ -311,6 +314,8 @@ public:
     bool BeginTransition(double now_ms, int time_ms, const std::vector<uint8_t> &rule,
                          int rule_w, int rule_h, int vague);
     bool TransitionActive() const { return trans_active_; }
+    // [trans type=0] — finish/cancel any transition without starting a new one.
+    void CancelTransition() { trans_active_ = false; }
     // Remaining transition time (ms). The kernel's wt holds the script for the
     // transition only — unrelated long tweens (a slow background pan started
     // under the trans) keep running while the dialogue continues.

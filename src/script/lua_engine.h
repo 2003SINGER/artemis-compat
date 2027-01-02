@@ -320,10 +320,13 @@ private:
     bool TagAutoMode(const std::string &tag, TagAttrs &m);
     bool TagSkip(const std::string &tag, TagAttrs &m);
     bool TagAutoSkipDisable(const std::string &tag, TagAttrs &m);
+    bool TagBacklog(const std::string &tag, TagAttrs &m);
+    bool TagWriteBacklog(const std::string &tag, TagAttrs &m);
     bool TagAlreadyRead(const std::string &tag, TagAttrs &m);
     bool TagExec(const std::string &tag, TagAttrs &m);
     bool TagAutoModeEvent(const std::string &tag, TagAttrs &m);
     bool TagKeyConfig(const std::string &tag, TagAttrs &m);
+    bool TagAvoid(const std::string &tag, TagAttrs &m);
     bool TagClickWait(const std::string &tag, TagAttrs &m);
     bool TagCallLua(const std::string &tag, TagAttrs &m);
     bool TagSetOnPush(const std::string &tag, TagAttrs &m);
@@ -369,6 +372,9 @@ private:
     bool TagProhibitRaw(lua_State *L);
     bool TagWordpartsRaw(lua_State *L);
     bool TagIndentRaw(lua_State *L);
+    void AppendPageTag(const std::string &layer, const std::string &token);
+    std::string FontTagToken(const std::map<std::string, std::string> &attrs) const;
+    void SetPseudoArray(const std::string &name, const std::vector<std::string> &values);
     bool TagFont(const std::string &tag, TagAttrs &m);
     bool TagFontDefault(const std::string &tag, TagAttrs &m);
     bool TagFontInit(const std::string &tag, TagAttrs &m);
@@ -419,6 +425,18 @@ private:
     void SetAutoMode(bool enabled);
     void SetCommandSkip(bool enabled);
     void SetControlSkip(bool enabled);
+    // keyconfig role dispatch (core parity): role → keys, with the core
+    // default Windows map when a role was never configured. An explicit empty
+    // `keys=""` disables the role instead of falling back to the default.
+    std::set<int> RoleKeys(int role) const;
+    bool RoleHasKey(int role, int key) const;
+    void DispatchKeyRoles();
+    void ToggleHideMode();
+    void EnterHideMode();
+    void ExitHideMode();
+    void SetAvoid(bool enabled);
+    // Reading a slot leaves transient playback modes disabled (no callbacks).
+    void ResetControlModesForLoad();
     void EvaluateSkipControl();
     void FireNamedEvent(const std::string &key);
     void UpdateVideos();
@@ -515,6 +533,17 @@ private:
     bool page_has_text_ = false;
     bool page_has_gated_read_ = false;
     bool page_was_read_ = false;
+    // Native history: per-message-layer tags for the current page, moved to
+    // backlog_pages_ on [rp] when writebacklog mode and backlog allow permit.
+    std::map<std::string, std::vector<std::string>> page_tags_;
+    struct BacklogPage {
+        std::vector<std::string> tags;
+        std::string font;  // page-start font token when includefont is on
+    };
+    std::vector<BacklogPage> backlog_pages_;
+    bool write_backlog_ = false;
+    bool backlog_allowed_ = true;
+    bool backlog_include_font_ = true;
     std::string last_print_script_;
     uint32_t last_print_pos_ = 0;
     bool last_print_valid_ = false;
@@ -523,7 +552,18 @@ private:
     // Generic setonX/delonX registry for handler kinds without dedicated state
     // (backlog/commandskip/controlskip/dirchg/hide/windowbutton ...).
     std::map<std::string, std::vector<std::pair<std::string, std::string>>> named_events_;
-    bool hidden_ = false;   // [hide] state (fires onhidein/onhideout)
+    // [hide] config + live hide mode. Role 3/4 (or [exec command=hide])
+    // temporarily hides the message layer and the configured window list,
+    // recording which of them were visible before hiding.
+    bool hide_allowed_ = true;
+    std::vector<std::string> hide_window_;
+    std::vector<std::pair<std::string, bool>> hidden_layers_;
+    bool hide_active_ = false;
+    // [avoid] config + role 15/16 state. The host owns the overlay/mute; the
+    // engine tracks the role state and exposes status.avoid to scripts.
+    std::string avoid_file_;
+    int avoid_windowbutton_ = 0;
+    bool avoid_active_ = false;
     // KrKr2-Next: [wait se=N] — released when voice N stops (or by input).
     bool se_wait_ = false;
     std::string wait_se_key_;
@@ -531,6 +571,10 @@ private:
     std::map<std::string, std::string> onsoundfinish_;
     // A [trans] tag began a transition; its following wait gates on animation.
     bool transition_wait_ = false;
+    // [trans input=] policy (0 never, 1 default, 2 only while skipping) and
+    // whether the current timed wait is a transition wait.
+    int transition_input_ = 1;
+    bool transition_waiting_ = false;
     // audio backend (splay/seplay/voplay) — non-owning (EngineContext owns)
     Audio *audio_ = nullptr;
     AudioChannels *sounds_ = nullptr;
@@ -571,6 +615,7 @@ private:
     std::string glyph_message_layer_;  // message layer selected at [glyph] time
     void HomeGlyph();                  // [glyph homing=1] follow the text pen
     bool link_active_ = false, link_enabled_ = true;   // [link]/[linkdisable]
+    bool page_has_choice_ = false;                      // link choice on this page
     std::string link_file_, link_label_;
     std::chrono::steady_clock::time_point wait_until_;
     std::set<std::string> seen_tags_;                   // first-occurrence tag trace

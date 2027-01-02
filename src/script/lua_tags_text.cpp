@@ -78,8 +78,10 @@ bool LuaEngine::TagFont(const std::string &tag, TagAttrs &m) {
                 font_loaded_ = true;
         }
     }
-    if (!msg_layer_.empty())
+    if (!msg_layer_.empty()) {
         for (const auto& kv : merged) font_of_[msg_layer_][kv.first] = kv.second;
+        AppendPageTag(msg_layer_, FontTagToken(m));
+    }
     auto hidden = merged.find("show");
     if (hidden != merged.end() && hidden->second == "none") return true;
     auto &slot = [&]() -> std::map<std::string, std::string> & {
@@ -166,6 +168,32 @@ bool LuaEngine::TagChgMsgEnd(const std::string &tag, TagAttrs &m) {
 
 bool LuaEngine::TagRp(const std::string &tag, TagAttrs &m) {
     if (!compositor_ || msg_layer_.empty()) return false;
+    if (write_backlog_ && backlog_allowed_) {
+        auto it = page_tags_.find(msg_layer_);
+        if (it != page_tags_.end()) {
+            bool has_text = false;
+            for (const auto &token : it->second)
+                if (token.rfind("print,data,", 0) == 0 &&
+                    token.size() > std::string("print,data,").size()) {
+                    has_text = true;
+                    break;
+                }
+            if (has_text) {
+                BacklogPage page;
+                page.tags = it->second;
+                if (backlog_include_font_) {
+                    auto fit = font_of_.find(msg_layer_);
+                    if (fit != font_of_.end())
+                        page.font = FontTagToken(fit->second);
+                }
+                backlog_pages_.push_back(std::move(page));
+                static constexpr size_t kMaxBacklogPages = 100;
+                if (backlog_pages_.size() > kMaxBacklogPages)
+                    backlog_pages_.erase(backlog_pages_.begin());
+            }
+        }
+    }
+    page_tags_.erase(msg_layer_);
     msg_text_.erase(msg_layer_);
     compositor_->SetText(msg_layer_, "", 40, 0xffffff);
     if (msg_layer_ == glyph_message_layer_) HomeGlyph();
@@ -177,6 +205,7 @@ bool LuaEngine::TagRuby(const std::string &tag, TagAttrs &m) {
     auto& page=msg_text_[msg_layer_];
     if (!page.ruby_active) {
         page.ruby_active=true; page.ruby_start=page.text.size(); page.ruby_text=m["text"];
+        AppendPageTag(msg_layer_, "ruby,text," + m["text"]);
     }
     return true;
 }
@@ -187,6 +216,7 @@ bool LuaEngine::TagRubyEnd(const std::string &tag, TagAttrs &m) {
     if (page.ruby_active) {
         page.ruby_active=false;
         page.ruby.push_back({page.ruby_start,page.text.size()-page.ruby_start,page.ruby_text});
+        AppendPageTag(msg_layer_, "/ruby");
         DispatchTag("print",{{"data",""}});
     }
     return true;
@@ -230,6 +260,7 @@ bool LuaEngine::TagPrint(const std::string &tag, TagAttrs &m) {
     }
     if (msg_layer_.empty()) return false;
     auto& page = msg_text_[msg_layer_];
+    if (!data.empty()) AppendPageTag(msg_layer_, "print,data," + data);
     auto& text = page.text;
     text += data;
     if (page.ruby_active) return true;
@@ -279,7 +310,10 @@ bool LuaEngine::TagPrint(const std::string &tag, TagAttrs &m) {
 bool LuaEngine::TagRt(const std::string &tag, TagAttrs &m) {
     if (!compositor_ || msg_layer_.empty()) return false;
     auto& text = msg_text_[msg_layer_].text;
-    if (m["omitblankline"] != "1" || (!text.empty() && text.back() != '\n')) text += '\n';
+    if (m["omitblankline"] != "1" || (!text.empty() && text.back() != '\n')) {
+        text += '\n';
+        AppendPageTag(msg_layer_, "rt");
+    }
     return true;
 }
 
@@ -289,6 +323,7 @@ bool LuaEngine::TagLink(const std::string &tag, TagAttrs &m) {
     link_enabled_ = true;
     link_file_ = m.count("file") ? m["file"] : std::string();
     link_label_ = m.count("label") ? m["label"] : std::string();
+    if (!link_label_.empty()) page_has_choice_ = true;
     return true;
 }
 
@@ -333,6 +368,51 @@ bool LuaEngine::TagDialog(const std::string &tag, TagAttrs &m) {
                                                 : (req.has_result ? "confirm" : "alert")) +
                       " accepted=" + (req.accepted ? "1" : "0") +
                       " len=" + std::to_string(req.text.size()));
+    return true;
+}
+
+void LuaEngine::AppendPageTag(const std::string &layer, const std::string &token) {
+    if (layer.empty() || token.empty()) return;
+    page_tags_[layer].push_back(token);
+}
+
+std::string LuaEngine::FontTagToken(
+    const std::map<std::string, std::string> &attrs) const {
+    std::string token = "font";
+    for (const auto &kv : attrs) {
+        if (kv.first.empty() || kv.second.empty()) continue;
+        token += "," + kv.first + "," + kv.second;
+    }
+    return token;
+}
+
+void LuaEngine::SetPseudoArray(const std::string &name,
+                               const std::vector<std::string> &values) {
+    if (name.empty()) return;
+    const std::string prefix = name + ".";
+    for (auto it = vars_.begin(); it != vars_.end();) {
+        if (it->first.rfind(prefix, 0) == 0) it = vars_.erase(it);
+        else ++it;
+    }
+    vars_[prefix + "size"] = std::to_string(values.size());
+    for (size_t i = 0; i < values.size(); ++i)
+        vars_[prefix + std::to_string(i)] = values[i];
+}
+
+bool LuaEngine::TagBacklog(const std::string &tag, TagAttrs &m) {
+    (void)tag;
+    if (m.count("allow")) backlog_allowed_ = m["allow"] != "0";
+    if (m.count("includefont")) backlog_include_font_ = m["includefont"] != "0";
+    if (m.count("clear") && m["clear"] != "0") {
+        backlog_pages_.clear();
+        page_tags_.clear();
+    }
+    return true;
+}
+
+bool LuaEngine::TagWriteBacklog(const std::string &tag, TagAttrs &m) {
+    (void)tag;
+    if (m.count("mode")) write_backlog_ = m["mode"] != "0";
     return true;
 }
 

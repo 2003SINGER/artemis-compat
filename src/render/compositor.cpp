@@ -1098,6 +1098,7 @@ Compositor::LayerInfo Compositor::GetLayerInfo(const std::string &id) const {
         info.width = l.w;
         info.height = l.h;
         info.draggable = l.draggable;
+        info.visible = l.visible;
         info.has_dragarea = l.has_dragarea;
         info.drag_l = l.drag_l;
         info.drag_t = l.drag_t;

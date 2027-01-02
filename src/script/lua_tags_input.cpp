@@ -8,6 +8,7 @@
 // controlskip / dirchg / hide / windowbutton ...).
 #include "script/lua_engine.h"
 #include "log/logger.h"
+#include <cctype>
 #include <cstdlib>
 #include <sstream>
 #include <string>
@@ -58,13 +59,23 @@ bool LuaEngine::TagAlreadyRead(const std::string &tag, TagAttrs &m) {
 }
 
 bool LuaEngine::TagExec(const std::string &tag, TagAttrs &m) {
+    (void)tag;
     const auto &cmd = m["command"];
     if (cmd == "automode") {
-        SetAutoMode(m.count("mode") ? m["mode"] != "0" : !auto_enabled_);
+        // [exec automode] without mode enables (core apply_exec_command).
+        SetAutoMode(m.count("mode") ? m["mode"] != "0" : true);
         return true;
     }
     if (cmd == "skip") {
         SetCommandSkip(m.count("mode") ? m["mode"] != "0" : !command_skip_);
+        return true;
+    }
+    if (cmd == "hide") {
+        ToggleHideMode();
+        return true;
+    }
+    if (cmd == "backlog") {
+        FireNamedEvent("onbacklogin");
         return true;
     }
     return false;
@@ -78,20 +89,49 @@ bool LuaEngine::TagAutoModeEvent(const std::string &tag, TagAttrs &m) {
 }
 
 bool LuaEngine::TagKeyConfig(const std::string &tag, TagAttrs &m) {
-    auto& keys=key_roles_[std::atoi(m["role"].c_str())];
-    keys.clear();
-    const auto& list=m["keys"];
-    size_t start=0;
-    while(start<list.size()) {
-        const size_t end=list.find(',',start);
-        const auto item=list.substr(start,end==std::string::npos ? end : end-start);
-        char* tail=nullptr;
-        const long key=std::strtol(item.c_str(),&tail,10);
-        if(tail!=item.c_str() && *tail=='\0' && key>=0 && key<InputState::Count)
-            keys.insert(static_cast<int>(key));
-        if(end==std::string::npos) break;
-        start=end+1;
+    (void)tag;
+    if (!m.count("role")) return false;
+    char* role_tail = nullptr;
+    const long role = std::strtol(m["role"].c_str(), &role_tail, 10);
+    if (role_tail == m["role"].c_str() || *role_tail != '\0') return false;
+    // Core parse_keyconfig: comma or any whitespace separates key ids; an
+    // unparsable id is ignored. An explicit empty list disables the role.
+    std::set<int> keys;
+    const std::string list = m.count("keys") ? m["keys"] : std::string();
+    size_t i = 0;
+    while (i < list.size()) {
+        while (i < list.size() &&
+               (list[i] == ',' ||
+                std::isspace(static_cast<unsigned char>(list[i]))))
+            ++i;
+        size_t j = i;
+        while (j < list.size() && list[j] != ',' &&
+               !std::isspace(static_cast<unsigned char>(list[j])))
+            ++j;
+        if (j > i) {
+            const std::string item = list.substr(i, j - i);
+            char* tail = nullptr;
+            const long key = std::strtol(item.c_str(), &tail, 10);
+            if (tail != item.c_str() && *tail == '\0' && key >= 0 &&
+                key < InputState::Count)
+                keys.insert(static_cast<int>(key));
+        }
+        i = j;
     }
+    key_roles_[static_cast<int>(role)] = keys;
+    return true;
+}
+
+// [avoid file=… windowbutton=…] — emergency overlay configuration. The host
+// presents the overlay and mutes output; the engine owns the role state.
+bool LuaEngine::TagAvoid(const std::string &tag, TagAttrs &m) {
+    (void)tag;
+    avoid_file_ = m.count("file") ? m["file"] : std::string();
+    avoid_windowbutton_ = m.count("windowbutton")
+                              ? std::atoi(m["windowbutton"].c_str()) : 0;
+    if (avoid_windowbutton_ < 0) avoid_windowbutton_ = 0;
+    if (avoid_windowbutton_ > 2) avoid_windowbutton_ = 2;
+    if (avoid_active_ && avoid_file_.empty()) SetAvoid(false);
     return true;
 }
 

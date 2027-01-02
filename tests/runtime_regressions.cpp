@@ -950,6 +950,189 @@ int main(int argc, char** argv) {
     for (int i=0; i<100; ++i) Check(events.CallGlobal("nested.callbacks.tick"), "invoke dotted callback");
     Check(lua_gettop(events.state()) == stack_top, "dotted callbacks must not leak parent tables on the Lua stack");
 
+    Check(events.DoString(R"(
+        e:tag{'chgmsg', id='hist'}
+        e:tag{'rp'}
+        e:tag{'writebacklog', mode='0'}
+        e:tag{'backlog', allow='1', includefont='1', clear='1'}
+        e:tag{'font', size='30'}
+        e:tag{'print', data='page1'}
+        e:tag{'rt'}
+        e:tag{'print', data='page2'}
+        e:tag{'var', name='t.mt', system='get_message_tags', id='hist', allfont='1'}
+        assert(e:var('t.mt.size') == '5', 'mt.size='..tostring(e:var('t.mt.size')))
+        assert(e:var('t.mt.2') == 'print,data,page1')
+        assert(e:var('t.mt.3') == 'rt')
+        assert(e:var('t.mt.4') == 'print,data,page2')
+        e:tag{'writebacklog', mode='1'}
+        e:tag{'rp'}
+        e:tag{'var', name='t.bs', system='get_backlog_size'}
+        assert(e:var('t.bs') == '1', 'backlog size='..tostring(e:var('t.bs')))
+        e:tag{'var', name='t.bt', system='get_backlog_tags', page='0', allfont='1'}
+        assert(e:var('t.bt.size') == '5', 'bt.size='..tostring(e:var('t.bt.size')))
+        assert(e:var('t.bt.2') == 'print,data,page1')
+        assert(e:var('t.bt.3') == 'rt')
+        assert(e:var('t.bt.4') == 'print,data,page2')
+        e:tag{'backlog', clear='1'}
+        e:tag{'var', name='t.bs2', system='get_backlog_size'}
+        assert(e:var('t.bs2') == '0')
+        e:tag{'rp'}
+        e:tag{'chgmsg', id='dialogue'}
+    )", "message tags/backlog"), "get_message_tags/get_backlog_* pseudo arrays and backlog clear");
+
+    // Full keyconfig role dispatch: unconfigured roles fall back to the core
+    // default keymap (Space hide, Up backlog, A auto, Shift skip toggle,
+    // Ctrl hold); explicit keyconfig overrides accept comma/space separators;
+    // explicit empty keys disable a role; toggles are edge-driven.
+    Check(events.DoString(R"(
+        role_hidein=0; role_hideout=0; role_backlogin=0; role_backlogout=0
+        role_autoin=0; role_autoout=0
+        function role_on_hidein(e) role_hidein=role_hidein+1 end
+        function role_on_hideout(e) role_hideout=role_hideout+1 end
+        function role_on_backlogin(e) role_backlogin=role_backlogin+1 end
+        function role_on_backlogout(e) role_backlogout=role_backlogout+1 end
+        function role_on_autoin(e) role_autoin=role_autoin+1 end
+        function role_on_autoout(e) role_autoout=role_autoout+1 end
+        e:tag{'setonhidein', handler='calllua', ['function']='role_on_hidein'}
+        e:tag{'setonhideout', handler='calllua', ['function']='role_on_hideout'}
+        e:tag{'setonbacklogin', handler='calllua', ['function']='role_on_backlogin'}
+        e:tag{'setonbacklogout', handler='calllua', ['function']='role_on_backlogout'}
+        e:tag{'setonautomodein', handler='calllua', ['function']='role_on_autoin'}
+        e:tag{'setonautomodeout', handler='calllua', ['function']='role_on_autoout'}
+        e:tag{'hide', allow='1', window='500.1'}
+        e:tag{'avoid', file='avoid.png', windowbutton='1'}
+    )", "role handlers"), "register role event handlers and hide/avoid config");
+    Check(compositor.GetLayerInfo("500.1").visible, "role fixture layer starts visible");
+    events.PushKeyDown(32); events.RunEnterFrame(); events.PushKeyUp(32); events.EndFrame();
+    Check(!compositor.GetLayerInfo("500.1").visible &&
+          events.DoString("assert(role_hidein==1 and role_hideout==0)", "hide in"),
+          "default role 3 (Space) enters hide mode, hides the window list and fires hidein once");
+    events.PushKeyDown(32); events.RunEnterFrame(); events.PushKeyUp(32); events.EndFrame();
+    Check(compositor.GetLayerInfo("500.1").visible &&
+          events.DoString("assert(role_hidein==1 and role_hideout==1)", "hide out"),
+          "default role 4 (same Space key) toggles hide off and restores the saved visibility");
+    Check(events.DoString("e:tag{'exec', command='hide'}; assert(role_hidein==2)", "exec hide") &&
+          !compositor.GetLayerInfo("500.1").visible,
+          "[exec command=hide] uses the same hide-mode state machine");
+    Check(events.DoString("e:tag{'hide', allow='0'}; assert(role_hideout==2)", "hide disable") &&
+          compositor.GetLayerInfo("500.1").visible,
+          "disabling hide while active exits the mode and restores visibility");
+    events.PushKeyDown(32); events.RunEnterFrame(); events.PushKeyUp(32); events.EndFrame();
+    Check(compositor.GetLayerInfo("500.1").visible,
+          "hide allow=0 disables the Space role as well");
+
+    events.PushKeyDown(38); events.RunEnterFrame(); events.PushKeyUp(38); events.EndFrame();
+    Check(events.DoString("assert(role_backlogin==1 and role_backlogout==0)", "backlog in"),
+          "default role 5 (Up) fires the backlog-in handler");
+    Check(events.DoString(
+        "e:tag{'keyconfig', role='5', keys=''}; "
+        "e:tag{'keyconfig', role='6', keys='38, 39'}; assert(role_backlogin==1)",
+        "backlog role override"), "keyconfig accepts comma and whitespace separated key ids");
+    events.PushKeyDown(38); events.RunEnterFrame(); events.PushKeyUp(38); events.EndFrame();
+    Check(events.DoString("assert(role_backlogin==1 and role_backlogout==1)", "backlog out"),
+          "role 5 disabled and role 6 bound to 38 only fires backlog-out");
+
+    events.PushKeyDown(65); events.RunEnterFrame(); events.PushKeyUp(65); events.EndFrame();
+    Check(events.DoString("assert(role_autoin==1 and role_autoout==0 and "
+                          "e:var('s.status.automode')=='1')", "auto in"),
+          "default role 9 (A) enables auto mode and fires autoin");
+    Check(events.DoString("e:tag{'keyconfig', role='10', keys='66'}", "auto out role"),
+          "bind explicit auto-out role");
+    events.PushKeyDown(66); events.RunEnterFrame(); events.PushKeyUp(66); events.EndFrame();
+    Check(events.DoString("assert(role_autoin==1 and role_autoout==1 and "
+                          "e:var('s.status.automode')=='0')", "auto out"),
+          "role 10 disables auto mode and fires autoout");
+
+    events.PushKeyDown(16); events.RunEnterFrame(); events.PushKeyUp(16); events.EndFrame();
+    Check(events.DoString("assert(e:var('s.status.commandskip')=='1')", "skip in"),
+          "default Shift role 12 enables command skip");
+    events.PushKeyDown(16); events.RunEnterFrame(); events.PushKeyUp(16); events.EndFrame();
+    Check(events.DoString("assert(e:var('s.status.commandskip')=='0')", "skip toggle out"),
+          "the same Shift key mapped to role 13 toggles command skip off");
+    Check(events.DoString(
+        "e:tag{'keyconfig', role='12', keys=''}; e:tag{'keyconfig', role='13', keys=''}; "
+        "assert(e:var('s.status.commandskip')=='0')", "skip roles cleared"),
+        "explicit empty keyconfig disables skip roles");
+    events.PushKeyDown(16); events.RunEnterFrame(); events.PushKeyUp(16); events.EndFrame();
+    Check(events.DoString("assert(e:var('s.status.commandskip')=='0')", "skip stays off"),
+          "a disabled role does not fall back to the default Shift binding");
+
+    Check(events.DoString(
+        "e:tag{'keyconfig', role='15', keys='67'}; "
+        "e:tag{'keyconfig', role='16', keys='67'}", "avoid roles"), "bind avoid roles");
+    events.PushKeyDown(67); events.RunEnterFrame(); events.PushKeyUp(67); events.EndFrame();
+    Check(events.DoString("assert(e:var('s.status.avoid')=='1')", "avoid in"),
+          "role 15 enters avoid mode when [avoid file=] is configured");
+    events.PushKeyDown(67); events.RunEnterFrame(); events.PushKeyUp(67); events.EndFrame();
+    Check(events.DoString("assert(e:var('s.status.avoid')=='0')", "avoid out"),
+          "the same key bound to role 16 toggles avoid off");
+    Check(events.DoString("e:tag{'avoid'}", "clear avoid config"),
+          "removing avoid config is accepted");
+    events.PushKeyDown(67); events.RunEnterFrame(); events.PushKeyUp(67); events.EndFrame();
+    Check(events.DoString("assert(e:var('s.status.avoid')=='0')", "avoid without config"),
+          "avoid cannot activate without a configured overlay file");
+
+    // [trans] type/input semantics from the core transition reference:
+    // type 0 cuts without a wait; type 1/2 start a transition whose wait is
+    // held and whose input policy comes from [trans input=] (not [wait]).
+    {
+        artc::Compositor transition_scene;
+        artc::LuaEngine transition;
+        Check(transition.Init(&packs, ini, "android", 1280, 720, &transition_scene),
+              "transition engine init");
+        Check(transition.DoString(
+            "e:tag{'trans', type='0', time='1000', input='1'}; e:tag{'wait', input='1'}",
+            "type0 cut"), "type=0 transition executes");
+        Check(!transition_scene.TransitionActive() && !transition.HasWaitState(),
+              "type=0 cuts immediately: no capture and no following wait");
+        Check(transition.DoString(
+            "e:tag{'trans', type='1', time='500', rule='unused', input='1'}; e:tag{'wait', input='1'}",
+            "type1 fade"), "type=1 transition starts");
+        Check(transition_scene.TransitionActive() && transition.HasWaitState(),
+              "type=1 fade starts a transition and the following wait holds for it");
+        transition.PushKeyDown(13); transition.RunEnterFrame();
+        transition.PushKeyUp(13); transition.EndFrame();
+        Check(!transition.HasWaitState(),
+              "input=1 allows a click to finish the transition wait early");
+        Check(transition.DoString(
+            "e:tag{'trans', type='1', time='500', input='0'}; e:tag{'wait', input='1'}",
+            "type1 input0"), "input=0 transition starts");
+        transition.PushKeyDown(13); transition.RunEnterFrame();
+        transition.PushKeyUp(13); transition.EndFrame();
+        Check(transition.HasWaitState(),
+              "input=0 forbids input from skipping the transition even when [wait input=1]");
+        transition.SetWaiting(false);
+        Check(transition.DoString(
+            "e:tag{'trans', type='1', time='500', input='2'}; e:tag{'wait', input='1'}",
+            "type1 input2"), "input=2 transition starts");
+        transition.PushKeyDown(13); transition.RunEnterFrame();
+        transition.PushKeyUp(13); transition.EndFrame();
+        Check(transition.HasWaitState(),
+              "input=2 ignores an ordinary click while skip mode is off");
+        transition.PushKeyDown(17); transition.RunEnterFrame();
+        Check(!transition.IsWaiting() && !transition.HasWaitState(),
+              "input=2 finishes the transition once skip mode becomes active");
+        transition.PushKeyUp(17); transition.EndFrame();
+        transition.SetWaiting(false);
+        Check(transition.DoString(
+            "e:tag{'keyconfig', role='14', keys=''}; e:tag{'trans', type='1', time='500', input='2'}; "
+            "e:tag{'wait', input='1'}", "type1 input2 disabled ctrl"), "skip-disabled transition starts");
+        transition.PushKeyDown(17); transition.RunEnterFrame(); transition.IsWaiting();
+        Check(transition.HasWaitState(),
+              "empty role 14 disables Ctrl skip, so input=2 keeps holding");
+        transition.PushKeyUp(17); transition.EndFrame();
+        transition.SetWaiting(false);
+        Check(transition.DoString(
+            "e:tag{'trans', type='1', time='500'}; e:tag{'trans', type='0'}", "cancel transition"),
+            "type=0 can cancel a running transition");
+        Check(!transition_scene.TransitionActive(), "type=0 cancels an active transition");
+        Check(transition.DoString(
+            "e:tag{'trans', type='1', time='200', input='1'}; e:tag{'wait', input='1'}",
+            "type1 default time"), "type=1 transition with explicit time starts");
+        Check(transition.HasWaitState(), "transition wait is active for remaining-time test");
+        transition.SetWaiting(false);
+    }
+
     // A tiny pack containing only synthetic scripts tests re-entrant native
     // dispatch: the Lua callback replaces the script being executed.
     std::string scene_tga(18, 0);

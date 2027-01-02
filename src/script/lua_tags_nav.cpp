@@ -69,7 +69,17 @@ bool LuaEngine::TagWait(const std::string &tag, TagAttrs &m) {
                     compositor_->PendingBlockingAnimationMs(NowMs()),
                     compositor_->PendingTextMs(NowMs()));
         }
-        if (pending > 1) SetTimedWait(static_cast<int>(std::min(pending, 2147483647.0)), m["input"] != "0");
+        if (pending > 1) {
+            // The script's [trans input=] policy, not [wait input=], decides
+            // whether a transition can be skipped by input/skip mode.
+            const bool skipping = control_skip_ || command_skip_;
+            const bool accept = transition_input_ == 1 ||
+                                (transition_input_ == 2 && skipping);
+            transition_waiting_ = true;
+            SetTimedWait(static_cast<int>(std::min(pending, 2147483647.0)), accept);
+        } else {
+            transition_waiting_ = false;
+        }
         return true;
     }
     int time = 0;
@@ -184,7 +194,12 @@ bool LuaEngine::TagSaveSs(const std::string &tag, TagAttrs &m) {
     };
     const int width=dimension("width",save_image_.width),height=dimension("height",save_image_.height);
     const auto path=SavePath(save_dir_,file);std::vector<uint8_t> png;
-    if(path.empty() || !save_image_.EncodePng(width,height,png) || !WriteSaveFile(path,png))
+    if(save_image_.rgba.empty() && (compositor_ && !compositor_->CanSnapshot())) {
+        // Headless hosts have no GL scene to read back; the checkpoint itself
+        // still saves. Keep this an explicit diagnostic rather than emitting a
+        // fake/placeholder image under the game's thumbnail name.
+        Log(kLogWarn,"savess: thumbnail skipped (headless host has no GL snapshot): "+file);
+    } else if(path.empty() || !save_image_.EncodePng(width,height,png) || !WriteSaveFile(path,png))
         Log(kLogError,"savess: cannot save scene thumbnail "+file);
     else Log(kLogInfo,"savess: wrote "+file+" "+std::to_string(width)+"x"+std::to_string(height));
     return true;

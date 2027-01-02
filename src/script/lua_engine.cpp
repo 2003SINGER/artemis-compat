@@ -1593,23 +1593,20 @@ void LuaEngine::DispatchFrameInput() {
         if (input_.Query(key,InputState::Decide) || (repeat && input_.Query(key,InputState::Push)))
             FireOnPush(key);
     }
-    const auto role=key_roles_.find(0);
-    if(role!=key_roles_.end()) {
-        for(int key:role->second) if(input_.Query(key,InputState::Decide)) {
-            AdvanceByInput();break;
+    for (int key : RoleKeys(0)) {
+        if (input_.Query(key, InputState::Decide)) {
+            AdvanceByInput();
+            break;
         }
-    } else if(input_.Query(13,InputState::Decide)) AdvanceByInput();
+    }
+
+    // Discrete keyconfig roles (hide / backlog / auto / skip / avoid).
+    DispatchKeyRoles();
 
     // Unified skip decision entry point for keyboard/Ctrl/controller/UI.
     bool ctrl_down = false;
-    const auto skip_role = key_roles_.find(14);
-    if (skip_role != key_roles_.end()) {
-        for (int key : skip_role->second) {
-            if (input_.Query(key, InputState::Down)) { ctrl_down = true; break; }
-        }
-    } else if (input_.Query(17, InputState::Down)) {
-        ctrl_down = true;
-    }
+    for (int key : RoleKeys(14))
+        if (input_.Query(key, InputState::Down)) { ctrl_down = true; break; }
     SetControlSkip(ctrl_down);
     EvaluateSkipControl();
 }
@@ -1980,6 +1977,126 @@ void LuaEngine::SetAutoMode(bool enabled) {
     if (script_runner_) script_runner_->EndEvent(token);
 }
 
+std::set<int> LuaEngine::RoleKeys(int role) const {
+    const auto it = key_roles_.find(role);
+    if (it != key_roles_.end()) return it->second;
+    // Core default_keymap (Windows). Mouse left (1/138) and wheel-down (137)
+    // reach advance through the pointer path instead of this table; explicit
+    // keyconfig role=0 can still bind them. An explicit `keys=""` override is
+    // stored in key_roles_ and returns above, disabling the role.
+    switch (role) {
+        case 0: return {13, 137};
+        case 3: case 4: return {32};
+        case 5: return {38, 136};
+        case 9: return {65};
+        case 12: case 13: return {16};
+        case 14: return {17};
+        default: return {};
+    }
+}
+
+bool LuaEngine::RoleHasKey(int role, int key) const {
+    return RoleKeys(role).count(key) != 0;
+}
+
+void LuaEngine::DispatchKeyRoles() {
+    // Core handle_role_key_edge: role 0 only reacts to Decide (handled in
+    // DispatchFrameInput); every other discrete role reacts to a key edge or
+    // an explicit Decide override; role 14 is held and handled separately.
+    for (int key = 0; key < InputState::Count; ++key) {
+        if (!(input_.Query(key, InputState::DownEdge) ||
+              input_.Query(key, InputState::Decide)))
+            continue;
+        for (int role = 3; role <= 16; ++role) {
+            if (!RoleHasKey(role, key)) continue;
+            switch (role) {
+                case 3: ToggleHideMode(); break;
+                case 4: if (!RoleHasKey(3, key)) ExitHideMode(); break;
+                case 5: FireNamedEvent("onbacklogin"); break;
+                case 6: FireNamedEvent("onbacklogout"); break;
+                case 9: SetAutoMode(true); break;
+                case 10:
+                case 11:
+                    if (!RoleHasKey(9, key)) SetAutoMode(false);
+                    break;
+                case 12:
+                    if (RoleHasKey(13, key)) SetCommandSkip(!command_skip_);
+                    else SetCommandSkip(true);
+                    break;
+                case 13:
+                    if (!RoleHasKey(12, key)) SetCommandSkip(false);
+                    break;
+                case 15:
+                    if (RoleHasKey(16, key)) SetAvoid(!avoid_active_);
+                    else SetAvoid(true);
+                    break;
+                case 16:
+                    if (!RoleHasKey(15, key)) SetAvoid(false);
+                    break;
+                default: break;
+            }
+        }
+    }
+}
+
+void LuaEngine::ToggleHideMode() {
+    if (hide_active_) ExitHideMode();
+    else EnterHideMode();
+}
+
+void LuaEngine::EnterHideMode() {
+    if (!compositor_ || !hide_allowed_ || hide_active_) return;
+    std::vector<std::string> targets = hide_window_;
+    if (!msg_layer_.empty() &&
+        std::find(targets.begin(), targets.end(), msg_layer_) == targets.end())
+        targets.push_back(msg_layer_);
+    hidden_layers_.clear();
+    for (const auto &id : targets) {
+        const auto info = compositor_->GetLayerInfo(id);
+        if (!info.found) continue;
+        hidden_layers_.emplace_back(id, info.visible);
+        if (info.visible) compositor_->SetProps(id, {{"visible", "0"}});
+    }
+    hide_active_ = true;
+    FireNamedEvent("onhidein");
+}
+
+void LuaEngine::ExitHideMode() {
+    if (!hide_active_) return;
+    if (compositor_)
+        for (auto it = hidden_layers_.rbegin(); it != hidden_layers_.rend(); ++it)
+            if (it->second) compositor_->SetProps(it->first, {{"visible", "1"}});
+    hidden_layers_.clear();
+    hide_active_ = false;
+    FireNamedEvent("onhideout");
+}
+
+void LuaEngine::SetAvoid(bool enabled) {
+    if (enabled && avoid_file_.empty()) return;
+    if (avoid_active_ == enabled) return;
+    avoid_active_ = enabled;
+    sysvals_["status.avoid"] = enabled ? "1" : "0";
+}
+
+void LuaEngine::ResetControlModesForLoad() {
+    // Core reset_control_modes_for_load: transient playback controls never
+    // survive a slot load, and no mode-out callbacks may run while the script
+    // is still being restored.
+    auto_enabled_ = false;
+    auto_timer_.Reset();
+    sysvals_["status.automode"] = "0";
+    command_skip_ = false;
+    sysvals_["status.commandskip"] = "0";
+    control_skip_ = false;
+    sysvals_["status.controlskip"] = "0";
+    hide_active_ = false;
+    hidden_layers_.clear();
+    avoid_active_ = false;
+    sysvals_["status.avoid"] = "0";
+    transition_input_ = 1;
+    transition_waiting_ = false;
+}
+
 void LuaEngine::SetCommandSkip(bool enabled) {
     if (enabled && !skip_allowed_) return;
     if (command_skip_ == enabled) return;
@@ -2005,8 +2122,10 @@ void LuaEngine::EvaluateSkipControl() {
         SetCommandSkip(false);
         return;
     }
-    // Never auto-select choices/links during forced skip.
-    if (link_active_) return;
+    // Never auto-select choices/links during forced skip. A link section can
+    // end before the page's click wait ([link]...[/link][@]); keep the
+    // protection sticky for the whole page until the wait is consumed.
+    if (link_active_ || page_has_choice_) return;
     if (!wait_accept_input_ || timed_wait_ || se_wait_ || !video_wait_.empty()) return;
     if (control_skip_ || (command_skip_ && skip_allowed_)) {
         if (compositor_) compositor_->FinishText(NowMs());
@@ -2043,9 +2162,11 @@ void LuaEngine::SetWaiting(bool w) {
     if (!w) {
         se_wait_ = false;
         timed_wait_ = false;
+        transition_waiting_ = false;
         page_has_text_ = false;
         page_has_gated_read_ = false;
         page_was_read_ = false;
+        page_has_choice_ = false;
         last_print_valid_ = false;
     }
     else if (!timed_wait_ && !se_wait_) wait_accept_input_ = true;
@@ -2121,6 +2242,13 @@ bool LuaEngine::IsWaiting() {
         // then clears timed_wait_ itself.
         SetWaiting(false);
     }
+    // [trans input=]: 1 lets skip mode finish the transition, 2 only when
+    // skipping is active; 0 never. A plain click is handled by AdvanceByInput
+    // through wait_accept_input_.
+    if (waiting_ && transition_waiting_ &&
+        (transition_input_ == 1 || transition_input_ == 2) &&
+        (control_skip_ || command_skip_))
+        SetWaiting(false);
     if (se_wait_ && (!sounds_ || !sounds_->IsPlaying(wait_se_key_))) {
         // Same ordering: announce OUT with the {sound} reason intact.
         SetWaiting(false);
@@ -2350,8 +2478,9 @@ bool LuaEngine::LoadSnapshot(const std::string& file) {
             if(prefix!="g." && prefix!="s." && prefix!="t.")vars_[v.first]=std::move(v.second);
         }
         advance(LoadPhase::RestoreData);
-        tag_queue_.clear();SuspendWait();SetAutoMode(false);
-        page_has_text_ = page_has_gated_read_ = page_was_read_ = false;
+        tag_queue_.clear();SuspendWait();ResetControlModesForLoad();
+        page_tags_.clear();backlog_pages_.clear();
+        page_has_text_ = page_has_gated_read_ = page_was_read_ = page_has_choice_ = false;
         last_print_valid_ = false;
         save_image_={};
         videos_.clear();emotes_.clear();if(audio_)audio_->StopAll();if(sounds_)sounds_->Reset();
@@ -2397,7 +2526,10 @@ bool LuaEngine::LoadSnapshot(const std::string& file) {
         if(prefix!="g." && prefix!="s." && prefix!="t.")vars_[v.first]=std::move(v.second);
     }
     advance(LoadPhase::RestoreData);
-    tag_queue_.clear();SuspendWait();SetAutoMode(false);
+    tag_queue_.clear();SuspendWait();ResetControlModesForLoad();
+    page_tags_.clear();backlog_pages_.clear();
+    page_has_text_ = page_has_gated_read_ = page_was_read_ = page_has_choice_ = false;
+    last_print_valid_ = false;
     save_image_={};
     videos_.clear();emotes_.clear();if(audio_)audio_->StopAll();if(sounds_)sounds_->Reset();
     onsoundfinish_.clear();pending_click_=false;drag_id_.clear();lyevents_.clear();

@@ -144,12 +144,14 @@ LuaEngine::TagTable() {
         {"uitrans", &LuaEngine::TagUiTrans},
         {"lydrag", &LuaEngine::TagLyDrag},
         {"hide", &LuaEngine::TagHide},
+        {"avoid", &LuaEngine::TagAvoid},
         // Recognized engine-informational / config tags: the framework owns
         // their UI, so store nothing and let the script continue instead of
         // dispatching them as unknown.
         {"scein", &LuaEngine::TagNoOp},          {"sceout", &LuaEngine::TagNoOp},
-        {"backlog", &LuaEngine::TagNoOp},
-        {"writebacklog", &LuaEngine::TagNoOp},   {"rclick", &LuaEngine::TagNoOp},
+        {"backlog", &LuaEngine::TagBacklog},
+        {"writebacklog", &LuaEngine::TagWriteBacklog},
+        {"rclick", &LuaEngine::TagNoOp},
         {"sysshow", &LuaEngine::TagNoOp},         {"syshide", &LuaEngine::TagNoOp},
         {"loadmask", &LuaEngine::TagNoOp},        {"alldelete", &LuaEngine::TagNoOp},
         {"autoskip_disable", &LuaEngine::TagAutoSkipDisable},

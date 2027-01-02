@@ -390,6 +390,7 @@ void RunCoreTests(const fs::path &pack_path, const fs::path &root) {
         // Should reach link wait and NOT jump to *picked!
         Check(s.runner.CurrentFile() == "script/b.iet", "ctrl skip stayed in script/b.iet");
         Check(s.runner.CurrentIndex() < 9, "ctrl skip never auto-selected link choice");
+        Check(s.lua.HasWaitState(), "ctrl skip still waits at the link choice");
         s.lua.PushKeyUp(17);
         s.StepFrame();
         s.AssertVar("s.status.controlskip", "0", "ctrl release disables controlskip");

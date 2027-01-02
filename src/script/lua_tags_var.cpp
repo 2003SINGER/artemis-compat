@@ -141,6 +141,39 @@ bool LuaEngine::TagVarRaw(lua_State *L) {
                     {"hour",date.tm_hour},{"minute",date.tm_min},{"second",date.tm_sec}})
                     vars_[prefix+field.first]=std::to_string(field.second);
             } else Log(kLogError,"date: local wall clock conversion failed");
+        } else if (S == "get_backlog_size") {
+            vars_[name] = std::to_string(backlog_pages_.size());
+        } else if (S == "get_backlog_tags") {
+            const long long requested = std::strtoll(rfield("page").c_str(), nullptr, 0);
+            const bool allfont = field("allfont") == "1" ||
+                                 field("allfont") == "true" ||
+                                 field("allfont") == "on";
+            std::vector<std::string> tags;
+            if (requested >= 0 &&
+                static_cast<size_t>(requested) < backlog_pages_.size()) {
+                const auto &page = backlog_pages_[static_cast<size_t>(requested)];
+                tags = page.tags;
+                if (allfont && !page.font.empty())
+                    tags.insert(tags.begin(), page.font);
+            }
+            SetPseudoArray(name, tags);
+        } else if (S == "get_message_tags") {
+            std::string id = field("id");
+            if (id.empty()) id = msg_layer_;
+            const bool allfont = field("allfont") == "1" ||
+                                 field("allfont") == "true" ||
+                                 field("allfont") == "on";
+            std::vector<std::string> tags;
+            auto page = page_tags_.find(id);
+            if (page != page_tags_.end()) tags = page->second;
+            if (allfont) {
+                auto fit = font_of_.find(id);
+                if (fit != font_of_.end()) {
+                    const std::string font = FontTagToken(fit->second);
+                    if (!font.empty()) tags.insert(tags.begin(), font);
+                }
+            }
+            SetPseudoArray(name, tags);
         } else if (std::string(sys) == "get_message_layer_height") {
             // Framework query (msg/ui.lua uihelp_over): the message
             // layer's content height after font layout — used to center
