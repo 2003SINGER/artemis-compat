@@ -28,7 +28,7 @@ python3 tools/macos/portable.py "$ROOT" "$BUILD/artemis-mac" --id mygame --pack 
 "$ROOT/$(basename "$ROOT").app/Contents/MacOS/Launcher" --check-paths
 ```
 
-可用 `--icon 图标.png` 指定本地图片。[构建器](tools/macos/portable.py) 会拒绝覆盖已有应用。启动器按自身位置找 `Game/<包名>` 和 `Save/`，自动创建存档目录。移动时保留原包旁的编号补丁和视频。应用采用本地签名，动态链接构建机的 FFmpeg，换 Mac 需核对 `otool -L` 显示的依赖。外层 `Patches/` 仍属设计方案。
+可用 `--icon 图标.png` 指定本地图片。[构建器](tools/macos/portable.py) 会拒绝覆盖已有应用。正常模式下，启动器按自身位置找 `Game/<包名>` 和 `Save/`，自动创建存档目录。启动器只接受 `--diagnostic`、`--check-paths`、`--help`/`-h`（忽略 `-psn_*`），不再转发任意引擎参数；开发用引擎参数请直接运行 `artemis-mac`。诊断模式使用 `<root>/Save-test`，见下文“诊断模式与 Launcher 参数”。移动时保留原包旁的编号补丁和视频。应用采用本地签名，动态链接构建机的 FFmpeg，换 Mac 需核对 `otool -L` 显示的依赖。外层 `Patches/` 仍属设计方案。
 
 - 《野良与皇女与流浪猫之心 2》HARUKAZE 版使用 `root.pfs`。片头、标题、Start、点击推进和中文对白可运行；正文背景/CG 至今不显示，已确认是提供的原包缺少全部 `image/` 资源，不能靠换运行时或改路径修复（见下文）。标题样式与 KR 版不同：两者是不同发行版，未取得 Windows 原版截图前不把 KR 当标准答案。移动到带空格的中文路径后，重启成功读取 `Save/system.dat`。剧情存档跨端互读未验收。
 - Kissrim 使用原生 `artemis-mac` 和原目录的 `Kissrim.pfs`、`.000`、`.040`。Windows 模式优先使用 `system.ini` 中的 Windows 画布，实测 1920×1080。窗口可缩放，点击和渲染共用逻辑坐标。Mac 正式构建加 `-DARTC_AUDIO_BACKEND=APPLE` 启用 AudioUnit。默认桌面测试构建只有静音音频接口。标题/正文、点击和标题按钮悬停已用隐藏窗口实测；本轮修复了悬停闪烁（见下文）。
@@ -47,6 +47,30 @@ mkdir -p "$RUN"
 ```
 
 按实际包名替换 `root.pfs`。可用 `--tap x,y@frame` 在引擎内点击，`--test-input 文本` 依次提供测试输入框答案。未提供答案或遇到交互确认框时，测试报错退出。帧数和截图完成只证明测试跑完，仍需核对画面和日志。
+
+### 诊断模式与 Launcher 参数
+
+Artemis 与同批其它引擎共用同一套约定：
+
+- 引擎：`--diagnostic` 必须和 `--test-save-dir DIR` 一起给（也支持 `--test-save-dir=DIR`）。只给其中之一、空值、重复给 test-save-dir 或未知参数，都会在启动前以退出码 2 报错；不会创建目录或打开包。诊断模式绝不显示或激活窗口：不带 `--headless` 时自动走 hidden（`NSApplicationActivationPolicyProhibited`，从不 order/activate，静音，绝不 `NSAlert`）；可与 `--headless --frames N` 组合。诊断模式不强制 `--frames`：给 `--frames N` 按帧退出，否则持续运行到被终止。`--hidden` 的旧语义保持（仍需 `--frames`，且与 `--headless` 互斥）。
+- 诊断时 `--test-save-dir` 是唯一存档目录，读写都指向它；同时出现的普通 `--save-dir` 只解析不使用、不创建；stderr 会打印 `artemis-mac: diagnostic mode: hidden|headless test-save-dir=…`（若普通 `--save-dir` 不同，附 ignored 说明），日志另有 `hidden window state … visible=no key=no appActive=no`。
+- Launcher（[Portable.swift](tools/macos/Portable.swift)）：只接受 `--diagnostic`、`--check-paths`、`--help`/`-h`，顺序任意；忽略 macOS 的 `-psn_*`。未知旗标和多余位置参数只向 stderr 打印错误+用法并以 2 退出，且发生在任何目录创建、`NSAlert`、exec 之前。`--help`/`-h` 打印用法并以 0 退出；`--check-paths` 只打印最终 argv 并以 0 退出，不创建目录；`--diagnostic --check-paths` 打印 Save-test 版 argv。诊断时 argv 的 `--save-dir` 与 `--test-save-dir` 都指向 `<root>/Save-test`（正常 `Save` 不出现在 argv 中），启动前只创建/检查 `Save-test`，不创建/写 `Save`。诊断/check-paths 下的运行期错误也只写 stderr（退出码 1），不弹窗。正常模式保留原有 `Save` 创建与错误弹窗。
+
+```sh
+"$ROOT/$(basename "$ROOT").app/Contents/MacOS/Launcher" --check-paths
+"$ROOT/$(basename "$ROOT").app/Contents/MacOS/Launcher" --diagnostic --check-paths
+"$ROOT/$(basename "$ROOT").app/Contents/MacOS/Launcher" --diagnostic   # 持续隐藏运行，终止信号退出
+"$BUILD/artemis-mac" "$ROOT/Game/root.pfs" --os windows \
+  --save-dir /path/to/normal-save --diagnostic --test-save-dir "$RUN/Save-test" --frames 180
+```
+
+本轮实测（2027-01，HARUKAZE/Kissrim 两个正式 App 已换新运行时与 Launcher 并重签）：
+
+- `ctest` 46/46；新增 `mac_diagnostic_requires_test_save_dir`、`mac_test_save_dir_requires_diagnostic`、`mac_test_save_dir_equals_requires_diagnostic`（保留上一轮的 hidden/exercise 校验）。引擎的 `--diagnostic` 单独、`--test-save-dir` 单独、`=DIR` 单独、缺值、重复、未知参数均退出 2；传入的不存在目录未被创建。
+- Kissrim 引擎 `--diagnostic --test-save-dir X --frames 300 --tap 960,485@140`（另给预置测试档的普通 `--save-dir Y`）：Y 的 `system.dat` 哈希与 mtime 不变，X 新写入 `system.dat`，日志恢复来源为 X；隐藏状态日志为 `visible=no key=no appActive=no`。`--diagnostic --test-save-dir=X --headless --frames 180` 正常退出 0；不带 frames 的 `--diagnostic` 可持续运行，被终止后无残留。
+- Launcher：`--bogus`、`--diagnostic --bogus`、位置参数、`--headless`、`--frames`、`--help --bogus` 均只向 stderr 输出错误+用法、退出 2，无 stdout、无 `Save-test` 创建、无残留 `artemis-mac` 进程；`--help`/`-h` 退出 0；普通与 `--diagnostic --check-paths` 都只打印 argv、不创建目录；`-psn_*` 被忽略。诊断 argv 中 `--save-dir` 与 `--test-save-dir` 均为 `Save-test`，不再出现普通 `Save`。
+- 临时 App 副本（`Game` 符号链接、独立根目录）及正式 App 短跑 `Launcher --diagnostic`：CGWindowList 对该 PID 的 `onscreen_windows=0`，`target_active=false`，前台应用不变；HARUKAZE 在 `Save-test/system.dat` 写入而根目录不产生 `Save`，Kissrim 仅创建空的 `Save-test`；带预置普通 `Save` 的副本再跑诊断，`Save` 哈希/mtime 不变。正式 App 的用户 `Save/system.dat` mtime 保持 16:16 / 16:19。
+- 未验证：遵守不抢焦点，未启动正常可见模式 App 复测其窗口/弹窗（代码路径保持原样，Launcher 正常模式的 NSAlert 仍在）；诊断持续运行用 SIGTERM 结束，未验收优雅退出；`--diagnostic --frames N` 有界退出的窗口/存档路径已测，但正常模式人工交互未重测。
 
 ### 2027-01 macOS 回归：HARUKAZE 背景/CG 与 Kissrim 悬停
 

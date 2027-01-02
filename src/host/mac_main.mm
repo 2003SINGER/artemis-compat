@@ -852,6 +852,9 @@ int main(int argc, char **argv) {
                          "usage: artemis-mac <game-dir|pack.pfs> [--os windows|android] [--headless|--hidden --frames N [--test-input text]] [--loose-first] [--scheduled-boot] [--zero-if-unset g.name]\n"
                          "  [--save-dir path] [--frames N | --exit-at-frame N]\n"
                          "  [--tap x,y@frame]... [--hover x,y@frame]... [--snapshot out.png@frame]...\n"
+                         "  [--diagnostic --test-save-dir DIR]  diagnostic run: never shown/activated (hidden unless\n"
+                         "                                      --headless), all saves forced to DIR; --test-save-dir also\n"
+                         "                                      accepts =DIR; both flags must be given together\n"
                          "  [--hidden]  window never shown/activated, audio muted, no native dialogs (requires --frames)\n"
                          "  [--exercise-view N]  hidden only: forced expose at N, 90%% resize at N+10, restore at N+20\n"
                          "Frames are positive, 1-based; exit follows snapshots at frame N.\n"
@@ -866,8 +869,10 @@ int main(int argc, char **argv) {
         std::string game_path = argv[1];
         std::string os = "windows";
         bool scheduled_boot = false, loose_first = false, headless = false, hidden = false;
+        bool diagnostic = false;
         std::string zero_if_unset;
         std::string save_dir;
+        std::string test_save_dir;
         std::deque<std::string> test_inputs;
         auto bad = [](const std::string &message) {
             std::fprintf(stderr, "artemis-mac: %s\n", message.c_str());
@@ -878,11 +883,22 @@ int main(int argc, char **argv) {
             const std::string option = argv[i];
             if (option == "--headless") { headless = true; continue; }
             if (option == "--hidden") { hidden = true; continue; }
+            if (option == "--diagnostic") { diagnostic = true; continue; }
+            if (option.rfind("--test-save-dir=", 0) == 0) {
+                const std::string value =
+                    option.substr(std::strlen("--test-save-dir="));
+                if (value.empty()) return bad("missing value for --test-save-dir");
+                if (!test_save_dir.empty())
+                    return bad("--test-save-dir may only be specified once");
+                test_save_dir = value;
+                continue;
+            }
             if (option == "--loose-first") { loose_first = true; continue; }
             if (option == "--scheduled-boot") { scheduled_boot = true; continue; }
             if (option != "--test-input" && option != "--zero-if-unset" && option != "--os" && option != "--save-dir" && option != "--tap" &&
                 option != "--hover" && option != "--snapshot" && option != "--frames" &&
-                option != "--exit-at-frame" && option != "--exercise-view")
+                option != "--exit-at-frame" && option != "--exercise-view" &&
+                option != "--test-save-dir")
                 return bad("unknown option: " + option);
             if (i + 1 >= argc || !*argv[i + 1] || std::strncmp(argv[i + 1], "--", 2) == 0)
                 return bad("missing value for " + option);
@@ -899,6 +915,10 @@ int main(int argc, char **argv) {
             } else if (option == "--save-dir") {
                 if (!save_dir.empty()) return bad("--save-dir may only be specified once");
                 save_dir = value;
+            } else if (option == "--test-save-dir") {
+                if (!test_save_dir.empty())
+                    return bad("--test-save-dir may only be specified once");
+                test_save_dir = value;
             } else if (option == "--frames" || option == "--exit-at-frame") {
                 if (g_exit_at_frame || !ParseFrame(value, g_exit_at_frame))
                     return bad("specify one positive integer frame limit");
@@ -950,14 +970,36 @@ int main(int argc, char **argv) {
         for (const auto &snapshot : g_snapshot_list)
             if (g_exit_at_frame && snapshot.frame > g_exit_at_frame) return bad("snapshot is after exit frame");
 
-        if (!headless && !hidden && !test_inputs.empty())
-            return bad("--test-input requires --headless or --hidden");
+        if (diagnostic && test_save_dir.empty())
+            return bad("--diagnostic requires --test-save-dir DIR");
+        if (!diagnostic && !test_save_dir.empty())
+            return bad("--test-save-dir requires --diagnostic");
         if (headless && !g_exit_at_frame) return bad("--headless requires --frames N");
+        // Explicit --hidden keeps its old contract (windowed and bounded).
         if (hidden && headless) return bad("--hidden is a windowed option; omit --headless");
         if (hidden && !g_exit_at_frame) return bad("--hidden requires --frames N");
+        // Diagnostic without --headless uses the same never-shown window, but
+        // unlike --hidden it may run indefinitely (e.g. from the Launcher).
+        if (diagnostic && !headless) hidden = true;
+        if (!headless && !hidden && !test_inputs.empty())
+            return bad("--test-input requires --headless or --hidden");
         if (g_exercise_view_frame &&
             (!hidden || !g_exit_at_frame || g_exercise_view_frame + 20 > g_exit_at_frame))
             return bad("--exercise-view requires --hidden and 20 frames of headroom");
+        // Diagnostic mode owns every save write. The normal --save-dir (if
+        // present) is parsed for compatibility but never created or passed to
+        // the engine, so the user's Save cannot be touched even if the
+        // override below were missed later.
+        if (diagnostic) {
+            const std::string normal_save = save_dir;
+            save_dir = test_save_dir;
+            std::string note = "artemis-mac: diagnostic mode: " +
+                               std::string(headless ? "headless" : "hidden") +
+                               " test-save-dir=" + save_dir;
+            if (!normal_save.empty() && normal_save != save_dir)
+                note += " (normal --save-dir ignored: " + normal_save + ")";
+            std::fprintf(stderr, "%s\n", note.c_str());
+        }
         if (!save_dir.empty()) {
             std::error_code ec;
             fs::create_directories(save_dir, ec);

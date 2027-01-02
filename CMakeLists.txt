@@ -155,6 +155,18 @@ if(ARTC_BUILD_MAC_HOST)
             COMMAND artemis-mac missing.pfs --exercise-view 10 --frames 30)
         set_tests_properties(mac_exercise_view_requires_hidden PROPERTIES
             PASS_REGULAR_EXPRESSION "exercise-view requires --hidden" TIMEOUT 5)
+        add_test(NAME mac_diagnostic_requires_test_save_dir
+            COMMAND artemis-mac missing.pfs --diagnostic --frames 10)
+        set_tests_properties(mac_diagnostic_requires_test_save_dir PROPERTIES
+            PASS_REGULAR_EXPRESSION "diagnostic requires --test-save-dir" TIMEOUT 5)
+        add_test(NAME mac_test_save_dir_requires_diagnostic
+            COMMAND artemis-mac missing.pfs --test-save-dir /tmp/artc-unused --frames 10)
+        set_tests_properties(mac_test_save_dir_requires_diagnostic PROPERTIES
+            PASS_REGULAR_EXPRESSION "test-save-dir requires --diagnostic" TIMEOUT 5)
+        add_test(NAME mac_test_save_dir_equals_requires_diagnostic
+            COMMAND artemis-mac missing.pfs --test-save-dir=/tmp/artc-unused --frames 10)
+        set_tests_properties(mac_test_save_dir_equals_requires_diagnostic PROPERTIES
+            PASS_REGULAR_EXPRESSION "test-save-dir requires --diagnostic" TIMEOUT 5)
     endif()
     if(_artc_audio STREQUAL "APPLE")
         # artemis-mac recompiles the core sources itself and does not link
