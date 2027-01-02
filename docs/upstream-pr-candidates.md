@@ -229,6 +229,20 @@ end of this section; no old candidate was dropped.
   backend/restore gap only (recorded 2 plays, RMS 1663.4/peak 3038, restore
   before continuation, unchanged QSAVE hash). Do not claim full-game audio
   validation. `ARTC_AUDIO_BACKEND` becomes a new public build surface.
+- **PulseAudio close race (X55, found during real play):** SDL2's
+  `PULSEAUDIO_CloseDevice` can free its stream state while libpulse still
+  invokes the write callback; the X55 real-play session aborted in the
+  `PulseMainloop` thread with `corrupted double-linked list` after 46 SDL
+  play tracks. The signature matches a known SDL2 defect with a one-line
+  upstream fix (clear the write callback under the mainloop lock before
+  disconnect; see [AnyPS5 PR #26132](https://github.com/boykopovar/AnyPS5/pull/26132)).
+  The backend opens one SDL device per voice, so replacing a voice exercises
+  that close path. On X55, `SDL_AUDIODRIVER=alsa` (PipeWire ALSA plugin to
+  the same Pulse sink) is the verified workaround: 10,500 frames / 309
+  prints / 60 `seplay` without an abort. Before upstream, either require an
+  SDL2 build with the close fix, document the ALSA workaround, or redesign
+  the backend to keep/reuse devices instead of closing per voice. Details in
+  `docs/verification-20270102.md`.
 
 ### 4.2 Script, state and audio semantics
 

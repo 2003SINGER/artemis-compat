@@ -671,3 +671,89 @@ Evidence is in
 archived in `v4-before-integration/`). No raw game audio or commercial data
 is retained. Earlier v4 limitations (missing real game BGM assets) remain
 unchanged; this synthetic root closes the backend/BGM-restore gap only.
+
+## X55 real playthrough: pack volumes and SDL2 PulseAudio close race
+
+This section records the first real play session of the current portable
+binary against ART-05 on X55 (not a synthetic pack). The isolated TEST root
+was `/storage/x55-port-tests/artemis-portable-20270102-v5-test`; no
+production launcher, formal entry or formal save was changed.
+
+### Pack volumes must all be exposed
+
+- The first TEST layout exposed only `ART-05/Game/game.pfs` (a symlink to the
+  game's base `root.pfs`). The pack chain loaded 267 entries, but resources
+  in `game.pfs.000` (669 entries) and `game.pfs.001` (3,211 entries) were
+  missing: `lyc: image not found` for backgrounds, `audio: cannot open
+  Vorbis stream` for BGM, and silent BGM/voice/SE.
+- Adding symlinks for `game.pfs.000` and `game.pfs.001` beside `game.pfs`
+  restored those resources. The real log then resolved BGM/SE/voice to
+  `game.pfs.001` and background images to `game.pfs.000`, and every
+  `audio: SDL play` opened a track without a missing-resource warning.
+- This is a deployment/layout requirement, not an engine change: every
+  volume in the game's pack chain must be reachable at the sibling path the
+  game expects.
+
+### Real play and the abort
+
+- Sway delivered real pointer clicks (title START, name prompt, YES, story
+  advance). The run reached the prologue: 208 `print` tags, 216 mouse
+  clicks, 39 `seplay` tags, 3 `splay` tags, at frame 9775 (~3 minutes).
+- It then aborted with glibc's `corrupted double-linked list (not small)`
+  (SIGABRT). The log had no preceding Lua/engine ERROR or WARN; the last
+  lines were an SDL voice open (track 46), a name-layer `SetText`, and the
+  glibc message. `SDL_OpenAudioDevice failed` was never logged.
+- `dmesg` showed `coredump: 340977(PulseMainloop): |/usr/lib/systemd/systemd-coredump pipe failed`.
+  The configured coredump handler pipe failed, so no core file exists; the
+  thread name shows the abort happened in the PulseAudio mainloop thread,
+  not in the main render/script thread.
+
+### Reproduction and root-cause evidence
+
+- Two deterministic click replays with the SDL PulseAudio backend did not
+  reproduce it: the archived fresh-Save replay reached 379 prints and 354
+  clicks (no abort), and was stopped after passing the original point.
+- Real-PulseAudio synthetic stress did not reproduce it either: 300
+  overlapping same-id voices, and 501 plays with BGM plus two SE channels,
+  both with 0 open failures and 0 aborts.
+- An aarch64 AddressSanitizer build could not start on X55
+  (`AddressSanitizer: CHECK failed ... kSpaceBeg`), so no ASAN trace exists;
+  the device's address-space layout is not compatible with that shadow.
+- The abort signature and thread match a known SDL2 PulseAudio defect:
+  `PULSEAUDIO_CloseDevice` disconnects/unrefs the stream and frees
+  `this->hidden` while libpulse may still invoke the stream's write callback
+  before the server answers `DELETE_PLAYBACK_STREAM`. The resulting
+  use-after-free surfaces as `pa_stream_unref -> pa_hashmap_free`/glibc heap
+  corruption on the mainloop thread. A public SDL2 fork carries the one-line
+  fix that clears the write callback under the mainloop lock before
+  disconnect ([AnyPS5 PR #26132](https://github.com/boykopovar/AnyPS5/pull/26132)).
+  Our SDL2 backend opens one SDL device per logical voice, so replacing a
+  playing voice exercises that close path. The exact call was not confirmed
+  with a core/backtrace; this remains a strongly matched intermittent
+  library defect, not a demonstrated bug in the Vorbis/ring logic.
+
+### X55 workaround: ALSA driver
+
+- `run-test.sh` now sets `SDL_AUDIODRIVER=alsa` after sourcing the session
+  env (the original script is kept as `run-test-pulse.sh`). On X55 the ALSA
+  default is the PipeWire ALSA plugin, so streams still reach the same
+  PulseAudio sink: during a synthetic run, `pactl list sink-inputs` showed
+  `PipeWire ALSA [artc-portable-arm64-test]` entries, and 325 rapid voice
+  plays logged 0 `SDL_OpenAudioDevice failed`.
+- The real-game ALSA validation ran 5 minutes 36 seconds: 10,500 frames,
+  309 `print` tags, 303 mouse clicks, 60 `seplay` tags, 5 `splay` tags, with
+  0 `SDL_OpenAudioDevice failed`, 0 engine ERROR, 0 glibc corruption and no
+  core. It passed the original abort point (the same target print and the
+  same voice file were played).
+- This is an X55 deployment workaround. Generic SDL2-backend users on a
+  PulseAudio host should use an SDL2 build containing the close fix, or set
+  `SDL_AUDIODRIVER=alsa` until their SDL2 is fixed. Candidate 4 in
+  `docs/upstream-pr-candidates.md` carries this note.
+
+Evidence is under
+`D:\desk\X55\aetherartemis-arm64-port-report\x55-tests\artemis-portable-20270102-v5-test\`
+(`REPORT.md`, `log-test-play-crash.log`,
+`log-test-play-fresh-pulse.log`, `log-test-play-alsa.log`,
+`log-test-play-baseonly.log`, `run-test.sh`, `run-test-pulse.sh`). The logs
+contain game text; they are local evidence only and are not shipped or
+committed.
