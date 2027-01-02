@@ -113,6 +113,11 @@ Options:
 - `--patch DIR` (repeatable; when present replaces conventional discovery)
 - `--game-dir DIR` and `--save-dir DIR` (optional overrides)
 - existing `--os`, `--frames`, `--tap`, `--journey`, `--assert`
+- `--key KEY[@frame]`, `--keydown KEY[@frame]`, `--keyup KEY[@frame]` —
+  inject key press / hold-start / release through the normal host
+  `InputState` path (so `setonpush`, `keyconfig` roles and Ctrl-skip behave
+  as they do for a real keyboard). A bare `--key` sends down+up on the same
+  frame; `@frame` defaults to the first frame when omitted.
 
 The old form `artc drive <pack> ...` is unchanged.
 
@@ -138,6 +143,19 @@ controller state. Relevant environment options:
 - `X55_FPS_SHM=<path>` — publish the real presented count after
   `SDL_GL_SwapWindow` via `src/cli/x55_fps_shm.hpp`; the platform owns the HUD.
   No HUD is created by the engine.
+
+### Layer-shader compatibility
+
+PC layer effects in legacy D3D9 FX form (`texture` globals, `sampler_state`,
+`void ps(..., out float4 result : COLOR0)`, `technique`) are normalized to
+self-contained ESSL 1.00 before compilation; register-style
+`sampler2D ... : register(sN)` sources remain supported. Unsupported DX11
+HLSL (`Texture2D`/`SamplerState`/`cbuffer`) is rejected with a specific
+`layer shader translate [id] failed: ...` diagnostic and the built-in shader
+remains as the fallback; compile/link errors also include the shader id.
+`[trans]` honors `type` (0 cut, 1 fade, 2 rule) and `input` (0 never, 1
+default click/skip, 2 only while skipping). See
+`docs/shader-compat-analysis.md` for the failure map and test coverage.
 
 ## Logging and provenance
 

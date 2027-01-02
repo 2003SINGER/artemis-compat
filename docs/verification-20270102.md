@@ -137,3 +137,112 @@ Using a copy of an existing 2-file test save (`system.dat` +
    choice-aware forced skip and full key-role dispatch, `lyedit` pixel
    operations/`lyc mask`/`trans` type semantics, audio-save state, and
    truncated-PF8-header stale-fallback hardening.
+
+---
+
+## Second-round verification (2027-01-02, later)
+
+**Additional code commits:** `8bc06a4` (drive key injection), `38a0ada`
+(indirect `calllua`/`call`/`jump` variables), `d9fa40e` (native history,
+full key roles, hide/avoid, transition policy, headless thumbnail
+diagnostic), `b47d75f` (legacy FX HLSL normalizer), `d397170` (pre-callback
+keymap snapshot), `554658a` (HLSL integer-literal promotion), and the docs
+commit containing this section. Reports `docs/shader-compat-analysis.md` and
+`docs/sample-matrix-firstpass.md` are from read-only sub-audits.
+
+### Build and test results
+
+- **WSL headless:** full build and **40/40 ctest** pass after the second-round
+  changes. New suites cover indirect targets (`asb_runner_regressions`,
+  `iet_regressions`), message/backlog pseudo-arrays, full key roles and the
+  same-edge start/stop case, transition `type`/`input`, choice protection,
+  and legacy/register/DX11 HLSL translation (31/31 real legacy files also
+  passed the translator in an out-of-tree scratch harness; no game shader
+  was committed).
+- **Real GLES (Mesa EGL/GLES 3.2):** a separate `ARTC_TEST_GLES=ON` build
+  compiled and executed a synthetic legacy-D3D9-FX fixture on the real GLES
+  context (uniform array + `out COLOR0` + `sampler_state`; pixel result
+  matched the expected `(96,16,128)` within tolerance), and the malformed
+  sampler fixture was rejected before GL. That environment's full
+  `compositor_regressions` later stops at the pre-existing
+  `outline darkens the border` assertion under Mesa/llvmpipe (the project's
+  GLES suite targets ANGLE or CGL); the legacy-HLSL block runs and passes
+  before that point.
+- **ARM64 GLES/SDL:** rebuilt `artc` at `554658a`. Final binary sha256
+  `b6e9c2181ee5254bf2c2b399389319688efe1559e9a783350f3e49d98979bb7c` (the
+  previous first-round binary was `df4acfa9…`).
+
+### WSL real-resource follow-up (ART-05)
+
+Fresh `/tmp` save directories and scheduled taps/keys were used; no formal
+save was touched.
+
+- **QLOAD after an indirect calllua fix:** `system/ui.asb *return_ui` uses
+  `[calllua function="$t.lua"]`; resolving the function name (and
+  `call`/`jump` file/label) through `ResolveValue` lets the yes/no dialog
+  complete. With taps paused during the dialog and `key 13` confirming
+  `bt_yes`, the log shows `load: v2 checkpoint restored via onLoad:
+  save1214.dat layers=152`, followed by story prints and choices, 0 ERROR.
+  After restart the title's thumbnail lookup warns in the headless host
+  because headless `LoadImage` does not read the save directory; the X55 GL
+  run below confirms thumbnails work.
+- **F3 command skip:** pressing key 114 after the text reveal settles runs
+  `adv_skip` → `skip {allow=1, unread=1}` → `exec command=skip mode=1`.
+  When the flow reaches the name-input dialog/selection, framework
+  `autoskip_disable` stops skip (observed `commandskip` 1 → 0 and
+  `skipmode_stop*`). Starting skip and mapping the same key to stop role 13
+  in one callback no longer self-stops; the role snapshot fix is covered by
+  a regression and the new mapping applies on the next physical edge.
+- **F2 auto:** key 113 at a settled text wait calls `adv_auto`, registers
+  `automode {allow=1, stopbyclick=1, stopbystop=1}` and `exec command=automode
+  mode=1`, advances one page automatically, then stops when the following
+  name dialog/selection opens. A longer uninterrupted auto run was not
+  obtained because the automated tap path loops back to the name dialog.
+- **Backlog key:** key 38 calls `adv_backlog`, performs `takess` and loads the
+  framework blog UI (buttons/resources such as `pc/uija/blog/*`), 0 ERROR.
+  ART-05 uses its Lua-level `log`/`get_lastlog` for this UI; the native
+  `get_backlog*` APIs are exercised by synthetic tests and ART-02's real
+  `get_message_tags` call site.
+- **Return to title:** key 122 at a settled wait calls `adv_title`, opens the
+  confirmation dialog, and `key 13` (`yesno_click` with `btn=bt_yes`) returns
+  through `estag02`/title assets without ERROR.
+
+### X55 v2 real-device results
+
+Independent test root: `/storage/x55-port-tests/artemis-portable-20270102-v2`
+(a copy of the first-round root with `ART-05/Save` cleared and a separate
+binary); `Game/game.pfs` remains a symlink to the read-only original pack.
+Scripts and logs are kept locally under
+`aetherartemis-arm64-port-report/x55-tests/artemis-portable-20270102-v2/`.
+Environmental note: the same pre-existing non-fatal `lyc: image not found:
+image/xga/bg/white|black` warnings appear as in the first-round log.
+
+| Probe | Result |
+| --- | --- |
+| ART-05 QSAVE stress run (6200 frames, 175 s, window found, peak RSS 157,112 KB) | `savess: wrote save1213.png … save1224.png 159x114` (30 thumbnail writes); first QSAVE committed `save1213.dat` and `system.dat`; **29** later QSAVE callbacks under the 100-frame stress schedule hit framework `system/ui/backlog.lua:660: bad argument #1 to 'pairs' (table expected, got nil)` and did not commit another checkpoint. The first normal-text QSAVE is clean; see remaining issues. |
+| ART-05 QLOAD run with taps paused during the dialog (5200 frames, 151 s, window found, peak RSS 157,052 KB) | **0 ERROR**, 13 pre-existing background warnings; title loaded `Save/save1213` thumbnail; `key 116` opened the dialog, `key 13` confirmed `bt_yes`; `load: v2 checkpoint restored via onLoad: save1213.dat layers=147`; 63 `1.80.mw.adv` prints and 84 choice-layer prints followed, with clicks resuming after the transition. |
+| ART-01 auth/shader probe (600 frames, 2 s) | **0 layer-shader errors, 0 total ERROR** (previously 21 shader compile errors + `lyshader failed` pairs). The game still emits its own Windows authentication `exit`; not bypassed. Process started and exited before the window poller observed it. |
+| Post-run state | `emulationstation` still the only listed emulator process (PID 2264), GPU governor `simple_ondemand`, `/dev/shm` empty, focus restored to ES (`RESTORED_ES=active`). No production save or entry script was modified. |
+
+### Remaining open items after this round
+
+1. **ART-01 authentication gate** still prevents a real title/story run; only
+   shader loading/compilation was revalidated on X55.
+2. **Repeated QSAVE outside a normal text state:** after the first successful
+   save, the stress schedule produced a framework Lua nil in `get_lastlog`
+   (`getText(block)` returned nil) and the subsequent save callbacks did not
+   commit a checkpoint. This needs a controlled reproduction on normal user
+   timings before deciding whether the fix belongs in the engine's stop/wait
+   state or is purely a title-script edge; the first normal QSAVE and the
+   subsequent QLOAD are verified.
+3. **Native backlog persistence/read-history import**, **DX11 HLSL
+   execution** (explicitly rejected with a diagnostic), **`lyedit` pixel
+   operations**, **`lyc mask=`**, audio/channel state in checkpoints, and
+   truncated-PF8-header stale-fallback hardening remain open.
+4. **Layer-button choice protection** during forced skip relies on the
+   framework's `autoskip_ctrl`/`autoskip_disable`; the engine's sticky
+   `page_has_choice_` flag covers `[link]` choices and synthetic tests, not
+   arbitrary `lyevent` choice layers.
+5. **X55 runs covered ART-05 save/load/thumbnail and ART-01 shader
+   loading**; skip/auto/backlog/return-title were verified in WSL and remain
+   to be repeated on X55 after the automated path loops past the name dialog.

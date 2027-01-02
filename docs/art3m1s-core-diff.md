@@ -4,6 +4,26 @@
 **Audit type:** static, read-only capability diff; no builds or tests were run.
 **Auditor scope:** artemis-compat C++ runtime vs art3m1s-core Rust reference, 12 requested areas.
 
+## 0. Status update after second-round implementation (2027-01-02, later)
+
+The evidence and ratings below are the **original static audit snapshot at
+`90cb9ff`**; they are retained for traceability. Subsequent commits
+`8bc06a4`, `38a0ada`, `d9fa40e`, `b47d75f`, `d397170`, `554658a` (plus the docs commit)
+supersede these specific findings:
+
+| Original finding | Current state after second round |
+| --- | --- |
+| Area 5: `backlog`/`writebacklog` are no-ops; no history queries | **Implemented natively** (`d9fa40e`): per-message-layer page tags (`font`/`print`/`rt`/`ruby`), `writebacklog`/`backlog` configuration, page capture on `rp`, and `get_backlog_size`/`get_backlog_tags`/`get_message_tags` pseudo-arrays; synthetic regressions cover clear/query semantics. ART-02's real `get_message_tags` use and ART-05's framework backlog UI (which uses its Lua-level log plus `get_lastlog`) were exercised in WSL. Native backlog is not yet persisted in ARCV checkpoints. |
+| Area 6: `autoskip_disable` ignored | Already fixed in first phase (`5f5fae2`); second-round role work confirms the active auto/command-skip flags are cleared while permission bits stay. |
+| Area 9: `lyedit` different, `trans` ignores `type`/`input` | `trans` now honors `type` (0 cut, 1 fade, 2 rule) and `input` (0 never, 1 default, 2 while skipping), with `[uitrans]` defaulting to a plain fade (`d9fa40e`). Legacy PC D3D9 FX HLSL now has a strict normalizer to ESSL (globals→uniforms, `sampler_state` aliases, `out COLOR0` entry, helpers, prelude, integer-literal promotion); register-style stays supported and DX11 HLSL fails with an explicit diagnostic (`b47d75f`, `554658a`). `lyedit` pixel ops, `lyc mask=`, and DX11 HLSL execution remain open. |
+| Area 11: only roles 0/1/14 consumed | **Full role dispatch** for roles 3–16 with the core default Windows keymap, explicit-empty disable, comma/whitespace key lists, hide/avoid state, and pre-callback keymap snapshots (so a key that starts skip is not immediately treated as its new stop binding). Host wheel/gamepad plumbing is still absent; keys 136/137 can be driven only through the existing key IDs. |
+| Area 1 (HLSL rendering) / ART-01 X55 blocker | The 21 PC shader compile errors are resolved on X55: the second-round ARM64 run reports **0 layer-shader errors and 0 total errors**. The game's own Windows authentication `exit` still ends the run at frame 600; it was not bypassed. Four trapezoid shaders needed integer-literal promotion on Mali and now compile as well. |
+
+New read-only analyses added in the same round:
+`docs/shader-compat-analysis.md` (exact PC HLSL failure map and translator
+design) and `docs/sample-matrix-firstpass.md` (anonymous 21-sample boot
+survey, PF2/PF6/PF8 and volume coverage).
+
 ## 1. Scope, method, and limits
 
 - **artemis-compat**: `/mnt/d/desk/X55/_wt-artemis-portable` (on this machine `D:\desk\X55\_wt-artemis-portable`), branch `feat/portable-runtime`, HEAD `90cb9ff` as supplied by the task. The worktree's `.git` link points at a missing worktree directory in this environment, so the revision could not be re-verified with git; findings are against the files present in the worktree.

@@ -42,6 +42,38 @@ single-title configuration. Proposed order follows dependencies.
    X55 but contains fork-specific host integration and the X55 FPS SHM writer;
    propose only after separating generic SDL/GLES host support from
    X55-specific `x55_fps_shm.hpp`/launcher conventions.
+9. **feat(host): drive harness key injection** — `8bc06a4`.
+   `src/cli/artc.cpp`, `src/cli/host_drive.cpp`. Adds
+   `--key/--keydown/--keyup` and `KEY[@frame]` through the normal
+   `InputState`/`setonpush`/`keyconfig` path; no device or title constants.
+10. **fix(script): resolve indirect calllua/call/jump targets** — `38a0ada`.
+    `src/script/asb_parser.cpp`, `src/script/iet_interpreter.cpp` and
+    `asb_runner_regressions`/`iet_regressions`. Handles
+    `function="$t.lua"` and variable `file`/`label` in both execution paths;
+    needed by shared dialog/return stubs.
+11. **feat(script): native backlog/message-tag history** — part of `d9fa40e`
+    (recommend splitting the history part into its own PR). `lua_engine.*`,
+    `lua_tags_text.cpp`, `lua_tags_var.cpp`, `tests/runtime_regressions.cpp`.
+    `writebacklog`/`backlog` settings, page capture on `rp`, and
+    `get_backlog_size`/`get_backlog_tags`/`get_message_tags` pseudo-arrays.
+    Native backlog is not yet persisted in checkpoints.
+12. **feat(script): full keyconfig roles, hide/avoid and transition policy** —
+    `d9fa40e` + `d397170` (recommend a separate PR from item 11).
+    `lua_engine.*`, `lua_tags_input.cpp`, `lua_tags_layer.cpp`,
+    `lua_tags_nav.cpp`, `compositor.*`, `tests/runtime_regressions.cpp`,
+    `tests/alreadyread_regressions.cpp`. Full role dispatch, explicit-empty
+    disable, default Windows keymap, hide/avoid state, `[trans]`
+    `type`/`input`, link-choice skip protection, and pre-callback keymap
+    snapshot. Wheel/gamepad host plumbing remains separate.
+13. **fix(render): legacy FX HLSL → ESSL normalizer and diagnostics** —
+    `b47d75f` + `554658a`. `src/render/hlsl_glsl.*`,
+    `src/render/layer_shader.*`, `tests/hlsl_glsl_regressions.cpp`, and the
+    synthetic legacy fixture in `tests/compositor_regressions.cpp`. Handles
+    the 31-shader legacy D3D9 FX family (texture/sampler_state, globals to
+    uniforms, out COLOR0, helpers, technique/vs removal, ESSL prelude,
+    integer-literal promotion), keeps register-style support, rejects DX11
+    with a clear diagnostic, and logs the shader id on failure. No compiler
+    dependency added; no game shader included.
 
 Do **not** upstream: X55 test root layouts, device evidence/logs, local
 launcher/entry changes, or single-title diagnostics. `art3m1s-core` is
