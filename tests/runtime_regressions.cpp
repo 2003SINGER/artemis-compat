@@ -1056,6 +1056,24 @@ int main(int argc, char** argv) {
     events.PushKeyDown(16); events.RunEnterFrame(); events.PushKeyUp(16); events.EndFrame();
     Check(events.DoString("assert(e:var('s.status.commandskip')=='0')", "skip stays off"),
           "a disabled role does not fall back to the default Shift binding");
+    // A key callback runs synchronously during the edge dispatch. Starting
+    // command skip and mapping that same key to role 13 (stop) must not stop
+    // the mode in the frame that started it; the new mapping applies to the
+    // next physical edge.
+    Check(events.DoString(R"(
+        function role_skip_start(e, p)
+            e:tag{'keyconfig', role='12', keys=''}
+            e:tag{'keyconfig', role='13', keys='114'}
+            e:tag{'exec', command='skip', mode='1'}
+        end
+        e:tag{'setonpush', key='114', handler='calllua', ['function']='role_skip_start'}
+    )", "skip start callback"), "register the skip-start key callback");
+    events.PushKeyDown(114); events.RunEnterFrame(); events.PushKeyUp(114); events.EndFrame();
+    Check(events.DoString("assert(e:var('s.status.commandskip')=='1')", "skip survives start edge"),
+          "role 13 mapped by the start callback does not stop skip on the same edge");
+    events.PushKeyDown(114); events.RunEnterFrame(); events.PushKeyUp(114); events.EndFrame();
+    Check(events.DoString("assert(e:var('s.status.commandskip')=='0')", "skip stop next edge"),
+          "the newly mapped role 13 stop key works on the next physical edge");
 
     Check(events.DoString(
         "e:tag{'keyconfig', role='15', keys='67'}; "

@@ -430,7 +430,12 @@ private:
     // `keys=""` disables the role instead of falling back to the default.
     std::set<int> RoleKeys(int role) const;
     bool RoleHasKey(int role, int key) const;
-    void DispatchKeyRoles();
+    // `roles` is the keymap as it was at the start of the frame's input
+    // dispatch. A setonpush callback may synchronously reconfigure roles (e.g.
+    // start skip and map the same key to role 13 as the stop key); that new
+    // mapping must apply to the next physical edge, not the edge that just
+    // started the mode.
+    void DispatchKeyRoles(const std::map<int, std::set<int>> &roles);
     void ToggleHideMode();
     void EnterHideMode();
     void ExitHideMode();

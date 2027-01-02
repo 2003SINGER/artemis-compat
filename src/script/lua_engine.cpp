@@ -1557,6 +1557,9 @@ void LuaEngine::AdvanceByInput() {
 }
 
 void LuaEngine::DispatchFrameInput() {
+    // Roles are sampled before any pointer/onpush callback can reconfigure
+    // keyconfig during this frame's edge dispatch.
+    const auto edge_roles = key_roles_;
     // A queued pointer tap is already a completed physical action. Layer hit
     // testing remains valid even when the script masks Decide to suppress the
     // separate CLICK key role (save/load screens use this while editing slots).
@@ -1601,7 +1604,7 @@ void LuaEngine::DispatchFrameInput() {
     }
 
     // Discrete keyconfig roles (hide / backlog / auto / skip / avoid).
-    DispatchKeyRoles();
+    DispatchKeyRoles(edge_roles);
 
     // Unified skip decision entry point for keyboard/Ctrl/controller/UI.
     bool ctrl_down = false;
@@ -1999,39 +2002,54 @@ bool LuaEngine::RoleHasKey(int role, int key) const {
     return RoleKeys(role).count(key) != 0;
 }
 
-void LuaEngine::DispatchKeyRoles() {
+void LuaEngine::DispatchKeyRoles(const std::map<int, std::set<int>> &roles) {
     // Core handle_role_key_edge: role 0 only reacts to Decide (handled in
     // DispatchFrameInput); every other discrete role reacts to a key edge or
     // an explicit Decide override; role 14 is held and handled separately.
+    const auto roleKeys = [&](int role) -> std::set<int> {
+        const auto it = roles.find(role);
+        if (it != roles.end()) return it->second;
+        switch (role) {
+            case 3: case 4: return {32};
+            case 5: return {38, 136};
+            case 9: return {65};
+            case 12: case 13: return {16};
+            default: return {};
+        }
+    };
+    const auto has = [&](int role, int key) {
+        const auto keys = roleKeys(role);
+        return keys.count(key) != 0;
+    };
     for (int key = 0; key < InputState::Count; ++key) {
         if (!(input_.Query(key, InputState::DownEdge) ||
               input_.Query(key, InputState::Decide)))
             continue;
         for (int role = 3; role <= 16; ++role) {
-            if (!RoleHasKey(role, key)) continue;
+            if (!has(role, key)) continue;
             switch (role) {
                 case 3: ToggleHideMode(); break;
-                case 4: if (!RoleHasKey(3, key)) ExitHideMode(); break;
+                case 4: if (!has(3, key)) ExitHideMode(); break;
                 case 5: FireNamedEvent("onbacklogin"); break;
                 case 6: FireNamedEvent("onbacklogout"); break;
                 case 9: SetAutoMode(true); break;
                 case 10:
                 case 11:
-                    if (!RoleHasKey(9, key)) SetAutoMode(false);
+                    if (!has(9, key)) SetAutoMode(false);
                     break;
                 case 12:
-                    if (RoleHasKey(13, key)) SetCommandSkip(!command_skip_);
+                    if (has(13, key)) SetCommandSkip(!command_skip_);
                     else SetCommandSkip(true);
                     break;
                 case 13:
-                    if (!RoleHasKey(12, key)) SetCommandSkip(false);
+                    if (!has(12, key)) SetCommandSkip(false);
                     break;
                 case 15:
-                    if (RoleHasKey(16, key)) SetAvoid(!avoid_active_);
+                    if (has(16, key)) SetAvoid(!avoid_active_);
                     else SetAvoid(true);
                     break;
                 case 16:
-                    if (!RoleHasKey(15, key)) SetAvoid(false);
+                    if (!has(15, key)) SetAvoid(false);
                     break;
                 default: break;
             }
