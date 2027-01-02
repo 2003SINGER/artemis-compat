@@ -112,6 +112,35 @@ std::string TranslateTypes(std::string s) {
     return s;
 }
 
+// HLSL implicitly promotes integer literals in float expressions (e.g.
+// `(1.0 - steps) / 2`), while ESSL 1.00 rejects mixed float/int arithmetic.
+// Convert integer tokens outside array subscripts to float literals. Array
+// indices (weights[0]) and identifiers containing digits (float3) stay intact.
+std::string FloatifyIntegerLiterals(const std::string &s) {
+    std::string out;
+    out.reserve(s.size() + 16);
+    int bracket = 0;
+    for (size_t i = 0; i < s.size();) {
+        const char c = s[i];
+        if (c == '[') { ++bracket; out += c; ++i; continue; }
+        if (c == ']') { if (bracket > 0) --bracket; out += c; ++i; continue; }
+        if (bracket == 0 && std::isdigit(static_cast<unsigned char>(c)) &&
+            (i == 0 || (!IdentChar(s[i - 1]) && s[i - 1] != '.'))) {
+            size_t j = i;
+            while (j < s.size() && std::isdigit(static_cast<unsigned char>(s[j]))) ++j;
+            if (j >= s.size() || (!IdentChar(s[j]) && s[j] != '.')) {
+                out += s.substr(i, j - i);
+                out += ".0";
+                i = j;
+                continue;
+            }
+        }
+        out += c;
+        ++i;
+    }
+    return out;
+}
+
 // Map HLSL sampler aliases to sampler2D uniform names. Explicit
 // `sampler S = sampler_state { texture = <T>; }` associations win over the
 // conventional samplerFore/Back/Mask/User names.
@@ -136,7 +165,7 @@ std::string TranslateCode(const std::string &src,
     s = ReplaceCall(s, "fmod", "mod", "");
     s = ReplaceCall(s, "atan2", "atan", "");
     s = ReplaceCall(s, "rsqrt", "inversesqrt", "");
-    return s;
+    return FloatifyIntegerLiterals(s);
 }
 
 size_t MatchPair(const std::string &s, size_t open, char o, char c) {

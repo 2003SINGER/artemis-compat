@@ -63,6 +63,7 @@ sampler samplerUser = sampler_state { texture = <textureUser>; MinFilter = LINEA
 float  alpha;
 float3 colorMultiply;
 float  param;
+float  steps;
 float  weights[8];
 const float3 graydata = float3(0.298912, 0.586611, 0.114478);
 
@@ -83,6 +84,8 @@ void ps(float2 texCoord0 : TEXCOORD0, float2 texCoord1 : TEXCOORD1, out float4 r
     float4 user = tex2D(samplerUser, texCoord1);
     float w = weights[0];
     float g = userFuncHelper(fore.r, param);
+    float s = (1.0 - steps) / 2;
+    float2 pair = float2(1, 0);
     float3 c = float3(fore.rgb) * graydata;
     if (fore.a > 0.0) {
         result = fore;
@@ -90,7 +93,7 @@ void ps(float2 texCoord0 : TEXCOORD0, float2 texCoord1 : TEXCOORD1, out float4 r
         result = back;
     }
     result.a *= mask.a * alpha;
-    result.rgb += user.rgb * w * g + c;
+    result.rgb += user.rgb * w * g + c * s + float3(pair, 0.0);
 }
 
 technique technique0
@@ -114,7 +117,8 @@ technique technique0
           Has(glsl, "uniform sampler2D textureMask;") && Has(glsl, "uniform sampler2D textureUser;"),
           "all sampler aliases map to texture uniforms");
     Check(Has(glsl, "uniform float alpha;") && Has(glsl, "uniform vec3 colorMultiply;") &&
-          Has(glsl, "uniform float param;") && Has(glsl, "uniform float weights[8];"),
+          Has(glsl, "uniform float param;") && Has(glsl, "uniform float steps;") &&
+          Has(glsl, "uniform float weights[8];"),
           "top-level globals become uniforms (including arrays)");
     Check(Has(glsl, "const vec3 graydata = vec3("), "const globals stay const and keep their initializer");
     Check(Has(glsl, "float userFuncHelper(float ax, float bx)") && Has(glsl, "return ax + bx;"),
@@ -123,6 +127,8 @@ technique technique0
           Has(glsl, "vec2 texCoord1 = resultCoord1;") && Has(glsl, "vec4 result;"),
           "legacy entry becomes a no-argument main with bound coordinates and out local");
     Check(Has(glsl, "gl_FragColor = result;"), "void entry writes the out local to gl_FragColor");
+    Check(Has(glsl, "/ 2.0;") && Has(glsl, "vec2(1.0, 0.0)") && Has(glsl, "weights[0]"),
+          "integer literals in float expressions become floats while array indices stay ints");
     Check(Has(glsl, "texture2D(textureFore, texCoord1)") &&
           Has(glsl, "texture2D(textureBack, texCoord0)") &&
           Has(glsl, "texture2D(textureMask, texCoord1)") &&
