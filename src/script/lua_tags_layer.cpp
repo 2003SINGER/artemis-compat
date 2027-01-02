@@ -55,7 +55,15 @@ bool LuaEngine::TagLyCreate(const std::string &tag, TagAttrs &m) {
     if (!compositor_ || !m.count("id") || !m.count("file")) return false;
     if (packs_) {
         compositor_->SetPackManager(packs_);
-        compositor_->LoadImage(m["id"], ResolvePackPath(m["file"]));
+        // [lyc mask=] is a same-size grayscale image whose red channel
+        // multiplies the stored image's alpha (core resolve_with_mask).
+        // Passing it through the load path avoids decoding the base twice;
+        // the following lyprop-visible "mask" parameter keeps it in ARCV.
+        const std::string mask = m.count("mask") ? ResolvePackPath(m["mask"]) : "";
+        if (compositor_->LoadImage(m["id"], ResolvePackPath(m["file"]), mask) &&
+            m.count("mask")) {
+            compositor_->SetProps(m["id"], {{"mask", mask}});
+        }
     }
     return true;
 }
@@ -184,6 +192,18 @@ bool LuaEngine::TagTrans(const std::string &tag, TagAttrs &m) {
 
 bool LuaEngine::TagLyEdit(const std::string &tag, TagAttrs &m) {
     if (!compositor_ || !m.count("id")) return false;
+    // [lyedit mode=...] — permanent CPU pixel processing of the layer image
+    // (core lyedit.rs). Negative/gray/sepia/add/multiply/blend; blend's
+    // `file` is an overlay placed at (left, top), not a layer image reload.
+    if (m.count("mode") && !m["mode"].empty()) {
+        const int left = m.count("left") ? std::atoi(m["left"].c_str()) : 0;
+        const int top = m.count("top") ? std::atoi(m["top"].c_str()) : 0;
+        const std::string overlay = m.count("file") ? ResolvePackPath(m["file"]) : "";
+        compositor_->EditLayerPixels(m["id"], m["mode"],
+                                     m.count("color") ? m["color"] : "",
+                                     overlay, left, top);
+        return true;
+    }
     // Replace a layer's image and/or restate its transform/alpha.
     if (m.count("file")) compositor_->LoadImage(m["id"], ResolvePackPath(m["file"]));
     std::map<std::string, std::string> props;

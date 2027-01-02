@@ -66,6 +66,12 @@ add_executable(compositor_index_regressions compositor_index_regressions.cpp)
 target_link_libraries(compositor_index_regressions PRIVATE artemis_core)
 add_test(NAME compositor_index_regressions COMMAND compositor_index_regressions)
 
+# GL-free pixel semantics shared by [lyc mask=] and [lyedit]: mask alpha
+# composition plus the six CPU edit modes. Headless build, synthetic buffers.
+add_executable(layer_image_ops_regressions layer_image_ops_regressions.cpp)
+target_link_libraries(layer_image_ops_regressions PRIVATE artemis_core)
+add_test(NAME layer_image_ops_regressions COMMAND layer_image_ops_regressions)
+
 add_executable(numeric_property_regressions numeric_property_regressions.cpp)
 target_link_libraries(numeric_property_regressions PRIVATE artemis_core)
 add_test(NAME numeric_property_regressions COMMAND numeric_property_regressions)

@@ -79,12 +79,42 @@ struct Layer {
     std::vector<float> mesh;
     // Semantic sources retained for ARCV v2 reconstruction (never GL handles).
     std::string source_file;
+    // [lyc mask=] resolved grayscale mask path (empty = no mask). The texture
+    // bound to this layer already includes the mask; source_file stays the
+    // original base image so reloads and ARCV can recreate the combination.
+    std::string mask_file;
+    // [lyedit] CPU pixel-edit state. Only layers that actually received an
+    // edit allocate pixels; source_file remains the unedited base image.
+    std::vector<uint8_t> edit_pixels;
+    int edit_w = 0, edit_h = 0;
+    // Ordered replay steps for ARCV capture/restore (one per applied edit).
+    struct EditStep {
+        std::string mode, color, file;
+        int left = 0, top = 0;
+    };
+    std::vector<EditStep> edit_steps;
     float text_size = 0;
     uint32_t text_color = 0;
     float text_wrap_width = 0;
     std::map<std::string, std::string> text_style;
     std::vector<TextRuby> text_ruby;
 };
+
+// ---- GL-free layer image operations (also exercised by headless tests) ----
+// [lyc mask=] — multiply each image pixel's alpha by the same-size mask's red
+// channel (white = opaque). Both buffers are RGBA8. Returns false, leaving
+// `image` untouched, when the sizes differ or a buffer is malformed.
+bool CompositeLayerMask(std::vector<uint8_t>& image, int width, int height,
+                        const std::vector<uint8_t>& mask, int mask_width,
+                        int mask_height);
+// [lyedit] — apply one CPU pixel mode in place to RGBA8 pixels. `color`
+// accepts RRGGBB/AARRGGBB for add/multiply; `overlay` is an RGBA8 image for
+// blend placed at (left, top). Returns false without modifying pixels for an
+// unknown mode, malformed buffers or a missing blend overlay.
+bool ApplyLayerEdit(std::vector<uint8_t>& pixels, int width, int height,
+                    const std::string& mode, const std::string& color,
+                    const std::vector<uint8_t>& overlay, int overlay_width,
+                    int overlay_height, int left, int top);
 
 class Compositor {
 public:
@@ -99,7 +129,18 @@ public:
     void SetProhibitRules(const std::string& head, const std::string& foot);
     void SetWordparts(const std::string& parts);
     void SetIndentRules(const std::string& pair, int range, bool nest);
-    bool LoadImage(const std::string &id, const std::string &file);
+    // `mask` (non-empty) is the [lyc mask=] grayscale mask for this image. An
+    // empty mask keeps a layer's existing mask; [lyprop mask=""] clears it.
+    bool LoadImage(const std::string &id, const std::string &file,
+                   const std::string &mask = std::string());
+    // [lyedit] — permanently process the layer's current CPU pixels in place.
+    // mode = negative/gray/sepia/add/multiply/blend; color = RRGGBB or
+    // AARRGGBB for add/multiply; file = RGBA overlay for blend at (left, top).
+    // Returns false with a diagnostic when the mode or source pixels are
+    // unavailable; on failure nothing changes.
+    bool EditLayerPixels(const std::string &id, const std::string &mode,
+                         const std::string &color, const std::string &file,
+                         int left, int top);
     bool LoadShader(const std::string& id, const std::string& file);
     // [lyrename id=… to=…] — move a layer's state to a new id.
     bool RenameLayer(const std::string& id, const std::string& to);
@@ -414,6 +455,13 @@ private:
     bool InitGl();
     bool ContainsPoint(const Layer& layer, float x, float y) const;
     uint32_t CreateTexture(const uint8_t *pixels, int w, int h);
+    // Decode a pack/save image to RGBA8 (extension search shared by lyc,
+    // lyc mask and lyedit). Logs a diagnostic and returns false on failure.
+    bool DecodeImageFile(const std::string &file, int &w, int &h,
+                         std::vector<uint8_t> &rgba);
+    // Rebuild a layer's bound texture from its base file, including any
+    // active lyedit result or grayscale mask. Keeps the old texture on failure.
+    bool RebuildLayerImage(uint32_t index);
     void DrawTransitionOverlay();
     void CaptureFrame();
     static bool ApplyParam(Layer &l, const std::string &param, float value);
