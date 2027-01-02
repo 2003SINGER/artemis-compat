@@ -54,6 +54,10 @@ add_executable(portable_regressions portable_regressions.cpp)
 target_link_libraries(portable_regressions PRIVATE artemis_core)
 add_test(NAME portable_regressions COMMAND portable_regressions)
 
+add_executable(host_vfs_regressions host_vfs_regressions.cpp)
+target_link_libraries(host_vfs_regressions PRIVATE artemis_core)
+add_test(NAME host_vfs_regressions COMMAND host_vfs_regressions)
+
 add_executable(system_voice_regressions system_voice_regressions.cpp)
 target_link_libraries(system_voice_regressions PRIVATE artemis_core)
 add_test(NAME system_voice_regressions COMMAND system_voice_regressions)
