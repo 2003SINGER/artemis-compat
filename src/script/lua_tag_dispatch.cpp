@@ -126,7 +126,11 @@ LuaEngine::TagTable() {
         {"voplay", &LuaEngine::TagAudio},        {"vbplay", &LuaEngine::TagAudio},
         {"bplay", &LuaEngine::TagAudio},         {"s2play", &LuaEngine::TagAudio},
         {"sestop", &LuaEngine::TagAudio},        {"sefade", &LuaEngine::TagAudio},
-        {"sepan", &LuaEngine::TagAudio},
+        {"sepan", &LuaEngine::TagAudio},         {"vstop", &LuaEngine::TagAudio},
+        {"vfade", &LuaEngine::TagAudio},         {"vpan", &LuaEngine::TagAudio},
+        {"sfadein", &LuaEngine::TagAudio},       {"sfadeout", &LuaEngine::TagAudio},
+        {"sefadein", &LuaEngine::TagAudio},      {"sefadeout", &LuaEngine::TagAudio},
+        {"voice", &LuaEngine::TagAudio},         {"/voice", &LuaEngine::TagAudio},
         // layers / transitions
         {"lyshader", &LuaEngine::TagLyShader},
         {"lyevent", &LuaEngine::TagLyEvent},

@@ -39,11 +39,37 @@ struct CheckpointFlow {
 using CheckpointScopes =
     std::vector<std::vector<std::pair<std::string, std::pair<bool, std::string>>>>;
 
+struct CheckpointBacklogPage {
+    std::vector<std::string> tags;
+    std::string font;   // page-start font token when includefont is on
+};
+
+inline bool operator==(const CheckpointBacklogPage& a, const CheckpointBacklogPage& b) {
+    return a.tags == b.tags && a.font == b.font;
+}
+
+// Native backlog history and its [writebacklog]/[backlog] configuration.
+// The currently open page is transient and is rebuilt by the game's onLoad;
+// only completed history pages are serialized here.
+struct CheckpointBacklog {
+    std::vector<CheckpointBacklogPage> pages;
+    bool write_backlog = false;
+    bool backlog_allowed = true;
+    bool backlog_include_font = true;
+};
+
+inline bool operator==(const CheckpointBacklog& a, const CheckpointBacklog& b) {
+    return a.pages == b.pages && a.write_backlog == b.write_backlog &&
+           a.backlog_allowed == b.backlog_allowed &&
+           a.backlog_include_font == b.backlog_include_font;
+}
+
 struct CheckpointV2 {
     VariableBank variables;
     CheckpointFlow flow;
     CheckpointScopes scopes;
     std::vector<SavedCommand> scene;
+    CheckpointBacklog backlog;
 };
 
 inline bool operator==(const CheckpointWait& a, const CheckpointWait& b) {

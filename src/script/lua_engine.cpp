@@ -1548,10 +1548,14 @@ void LuaEngine::ClickAt(float x, float y) {
     pending_click_=true;click_x_=x;click_y_=y;
 }
 
-void LuaEngine::AdvanceByInput() {
+void LuaEngine::AdvanceByInput(bool physical) {
     if (advanced_this_frame_) return;
     advanced_this_frame_ = true;
-    if (auto_enabled_ && auto_stop_click_) { SetAutoMode(false); return; }
+    if (auto_enabled_ && auto_stop_click_) {
+        if (physical) { SetAutoMode(false); return; }
+        // Script-injected Decide (e.g. a framework's dummy click) advances
+        // the page without cancelling auto mode.
+    }
     if (wait_accept_input_ && compositor_ && compositor_->FinishText(NowMs())) return;
     if (wait_accept_input_) SetWaiting(false);
 }
@@ -1566,6 +1570,8 @@ void LuaEngine::DispatchFrameInput() {
     const bool direct_click=pending_click_;
     const bool click=direct_click ||
         (input_.Overridden(1) && input_.Query(1,InputState::Decide));
+    const bool physical_click = direct_click ||
+        (!input_.Overridden(1) && input_.Query(1, InputState::Decide));
     const float x=direct_click ? click_x_ : mouse_x_;
     const float y=direct_click ? click_y_ : mouse_y_;
     pending_click_=false;
@@ -1585,7 +1591,7 @@ void LuaEngine::DispatchFrameInput() {
     }
     if (click && (direct_click || !input_.Overridden(1) || input_.Query(1,InputState::Decide)))
         DispatchClick(x, y, !direct_click || !input_.Overridden(1) ||
-                              input_.Query(1, InputState::Decide));
+                              input_.Query(1, InputState::Decide), physical_click);
     // Key callbacks can alter their registrations, enqueue scripts, or emit
     // another virtual key. Iterate key ids, then evaluate the click role once.
     for (int key=2;key<InputState::Count;++key) {
@@ -1598,7 +1604,7 @@ void LuaEngine::DispatchFrameInput() {
     }
     for (int key : RoleKeys(0)) {
         if (input_.Query(key, InputState::Decide)) {
-            AdvanceByInput();
+            AdvanceByInput(false);
             break;
         }
     }
@@ -1614,11 +1620,11 @@ void LuaEngine::DispatchFrameInput() {
     EvaluateSkipControl();
 }
 
-void LuaEngine::DispatchClick(float x, float y, bool allow_fallback) {
+void LuaEngine::DispatchClick(float x, float y, bool allow_fallback, bool physical) {
     if (!compositor_) {
         if (!allow_fallback) return;
         if (onpush_.count(1)) FireOnPush(1);
-        else AdvanceByInput();
+        else AdvanceByInput(physical);
         return;
     }
     // KrKr2-Next: the real engine dispatches a click to the frontmost layer
@@ -1651,7 +1657,7 @@ void LuaEngine::DispatchClick(float x, float y, bool allow_fallback) {
         DoString("if btn then btn.cursor=nil end", "clear-btn-cursor");
         if (!allow_fallback) return;
         if (onpush_.count(1)) { Log(kLogInfo, "click: fallback -> onpush key 1"); FireOnPush(1); }
-        else { Log(kLogInfo, "click: fallback -> advance"); AdvanceByInput(); }
+        else { Log(kLogInfo, "click: fallback -> advance"); AdvanceByInput(physical); }
         return;
     }
     if (!FilterEvent("lyevent", attrs)) return;
@@ -2277,8 +2283,16 @@ bool LuaEngine::IsWaiting() {
     }
     if (waiting_ && !timed_wait_ && !se_wait_ && auto_enabled_) {
         bool blocked = compositor_ && compositor_->PendingTextMs(NowMs()) > 0;
-        for (const auto& key : auto_sync_se_)
-            if (sounds_ && sounds_->IsPlaying(key)) { blocked = true; break; }
+        if (!auto_sync_se_.empty()) {
+            for (const auto& key : auto_sync_se_)
+                if (sounds_ && sounds_->IsPlaying(key)) { blocked = true; break; }
+        } else if (sounds_) {
+            for (const auto& channel : voice_channels_)
+                if (channel.second && sounds_->IsPlaying(channel.first)) {
+                    blocked = true;
+                    break;
+                }
+        }
         const auto delay = vars_.find("s.automodewait");
         const double ms = delay == vars_.end() ? 1000 : std::atof(delay->second.c_str());
         if (auto_timer_.Ready(NowMs(), ms, blocked)) SetWaiting(false);
@@ -2443,6 +2457,13 @@ bool LuaEngine::SaveSnapshot(const std::string& file) {
         command.attrs["mode"]=entry.enabled?"enable":"disable";
         checkpoint.scene.push_back(std::move(command));
     }
+    // Native backlog history belongs to the runtime checkpoint; the open
+    // page is rebuilt by onLoad and is deliberately not serialized.
+    for(const auto& page:backlog_pages_)
+        checkpoint.backlog.pages.push_back({page.tags,page.font});
+    checkpoint.backlog.write_backlog=write_backlog_;
+    checkpoint.backlog.backlog_allowed=backlog_allowed_;
+    checkpoint.backlog.backlog_include_font=backlog_include_font_;
     std::vector<uint8_t> bytes;
     if(!EncodeCheckpointV2(checkpoint,bytes,error) || !WriteSaveFile(path,bytes)) {
         Log(kLogError,"save: checkpoint write failed "+file+": "+error);return false;
@@ -2498,10 +2519,16 @@ bool LuaEngine::LoadSnapshot(const std::string& file) {
         advance(LoadPhase::RestoreData);
         tag_queue_.clear();SuspendWait();ResetControlModesForLoad();
         page_tags_.clear();backlog_pages_.clear();
+        for(const auto& page:checkpoint.backlog.pages)
+            backlog_pages_.push_back({page.tags,page.font});
+        write_backlog_=checkpoint.backlog.write_backlog;
+        backlog_allowed_=checkpoint.backlog.backlog_allowed;
+        backlog_include_font_=checkpoint.backlog.backlog_include_font;
         page_has_text_ = page_has_gated_read_ = page_was_read_ = page_has_choice_ = false;
         last_print_valid_ = false;
         save_image_={};
         videos_.clear();emotes_.clear();if(audio_)audio_->StopAll();if(sounds_)sounds_->Reset();
+        voice_channels_.clear();
         onsoundfinish_.clear();pending_click_=false;drag_id_.clear();lyevents_.clear();
         if(script_runner_)script_runner_->DiscardFlow();
         ClearVarScopes();
@@ -2546,10 +2573,14 @@ bool LuaEngine::LoadSnapshot(const std::string& file) {
     advance(LoadPhase::RestoreData);
     tag_queue_.clear();SuspendWait();ResetControlModesForLoad();
     page_tags_.clear();backlog_pages_.clear();
+    write_backlog_=false;
+    backlog_allowed_=true;
+    backlog_include_font_=true;
     page_has_text_ = page_has_gated_read_ = page_was_read_ = page_has_choice_ = false;
     last_print_valid_ = false;
     save_image_={};
     videos_.clear();emotes_.clear();if(audio_)audio_->StopAll();if(sounds_)sounds_->Reset();
+    voice_channels_.clear();
     onsoundfinish_.clear();pending_click_=false;drag_id_.clear();lyevents_.clear();
     if(script_runner_)script_runner_->DiscardFlow();
     ClearVarScopes();

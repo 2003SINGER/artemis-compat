@@ -131,6 +131,25 @@ bool PutScene(std::vector<uint8_t>& out, const std::vector<SavedCommand>& scene,
     return true;
 }
 
+bool PutBacklog(std::vector<uint8_t>& out, const CheckpointBacklog& backlog,
+                std::string& error) {
+    if (backlog.pages.size() > kMaxItems)
+        return Fail(error, "too many checkpoint backlog pages");
+    PutBool(out, backlog.write_backlog);
+    PutBool(out, backlog.backlog_allowed);
+    PutBool(out, backlog.backlog_include_font);
+    Put32(out, static_cast<uint32_t>(backlog.pages.size()));
+    for (const auto& page : backlog.pages) {
+        if (page.tags.size() > kMaxItems)
+            return Fail(error, "too many checkpoint backlog tags");
+        if (!PutString(out, page.font, error)) return false;
+        Put32(out, static_cast<uint32_t>(page.tags.size()));
+        for (const auto& tag : page.tags)
+            if (!PutString(out, tag, error)) return false;
+    }
+    return true;
+}
+
 struct Reader {
     const std::vector<uint8_t>& data;
     size_t pos = 0;
@@ -289,23 +308,47 @@ bool GetScene(Reader& in, std::vector<SavedCommand>& scene) {
     return in.Done();
 }
 
+bool GetBacklog(Reader& in, CheckpointBacklog& backlog) {
+    if (!in.Bool(backlog.write_backlog) || !in.Bool(backlog.backlog_allowed) ||
+        !in.Bool(backlog.backlog_include_font)) return false;
+    uint32_t pages = 0;
+    if (!in.Count(pages)) return false;
+    for (uint32_t i = 0; i < pages; ++i) {
+        CheckpointBacklogPage page;
+        if (!in.String(page.font)) return false;
+        uint32_t tags = 0;
+        if (!in.Count(tags)) return false;
+        for (uint32_t j = 0; j < tags; ++j) {
+            std::string tag;
+            if (!in.String(tag)) return false;
+            page.tags.push_back(std::move(tag));
+        }
+        backlog.pages.push_back(std::move(page));
+    }
+    return in.Done();
+}
+
 } // namespace
 
 bool EncodeCheckpointV2(const CheckpointV2& input, std::vector<uint8_t>& output,
                         std::string& error) {
     error.clear();
     output.clear();
-    std::vector<uint8_t> variables, flow, scopes, scene;
+    std::vector<uint8_t> variables, flow, scopes, scene, backlog;
     if (!PutVariables(variables, input.variables, error) ||
         !PutFlow(flow, input.flow, error) ||
         !PutScopes(scopes, input.scopes, error) ||
-        !PutScene(scene, input.scene, error)) return false;
+        !PutScene(scene, input.scene, error) ||
+        !PutBacklog(backlog, input.backlog, error)) return false;
     output = {'A', 'R', 'C', 'V'};
-    Put32(output, 2);
+    // Version 3 adds the backlog/history section. Decode still accepts the
+    // earlier four-section version 2 written by previous builds.
+    Put32(output, 3);
     PutSection(output, variables);
     PutSection(output, flow);
     PutSection(output, scopes);
     PutSection(output, scene);
+    PutSection(output, backlog);
     if (output.size() + 4 > kMaxBytes) return Fail(error, "checkpoint is too large");
     Put32(output, crc32(0, output.data(), output.size()));
     return true;
@@ -318,7 +361,8 @@ bool DecodeCheckpointV2(const std::vector<uint8_t>& bytes, CheckpointV2& output,
     if (std::memcmp(bytes.data(), "ARCV", 4) != 0) return Fail(error, "invalid checkpoint magic");
     Reader in{bytes, 4, bytes.size(), error};
     uint32_t version = 0;
-    if (!in.U32(version) || version != 2) return Fail(error, "unsupported checkpoint version");
+    if (!in.U32(version) || (version != 2 && version != 3))
+        return Fail(error, "unsupported checkpoint version");
     const uint32_t expected = crc32(0, bytes.data(), bytes.size() - 4);
     uint32_t actual = 0;
     for (int i = 0; i < 4; ++i) actual |= static_cast<uint32_t>(bytes[bytes.size() - 4 + i]) << (i * 8);
@@ -327,10 +371,13 @@ bool DecodeCheckpointV2(const std::vector<uint8_t>& bytes, CheckpointV2& output,
 
     CheckpointV2 next;
     Reader variables{bytes, 0, 0, error}, flow{bytes, 0, 0, error};
-    Reader scopes{bytes, 0, 0, error}, scene{bytes, 0, 0, error};
+    Reader scopes{bytes, 0, 0, error}, scene{bytes, 0, 0, error},
+        backlog{bytes, 0, 0, error};
     if (!in.Section(variables) || !in.Section(flow) || !in.Section(scopes) || !in.Section(scene)) return false;
+    if (version == 3 && !in.Section(backlog)) return false;
     if (!GetVariables(variables, next.variables) || !GetFlow(flow, next.flow) ||
         !GetScopes(scopes, next.scopes) || !GetScene(scene, next.scene)) return false;
+    if (version == 3 && !GetBacklog(backlog, next.backlog)) return false;
     if (!in.Done()) return Fail(error, "trailing checkpoint data");
     output = std::move(next);
     return true;

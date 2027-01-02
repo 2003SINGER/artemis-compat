@@ -644,6 +644,69 @@ int main(int argc, char** argv) {
         e:tag{'exec', command='automode', mode=0}
         e:tag{'exec', command='skip', mode=0}
     )", "autoskip disable"), "autoskip_disable cancels active auto and command skip");
+    // A script-injected/dummy Decide advances the wait but must not cancel
+    // auto mode; only a physical pointer click stops it (core stopbyclick).
+    Check(auto_script.DoString(R"(
+        auto_out=0
+        e:tag{'automode', allow=1}; e:tag{'exec', command='automode', mode=1}
+        e:tag{'keyconfig', role=0, keys='124'}
+        assert(e:var('s.status.automode') == '1')
+    )", "virtual auto setup"), "prepare virtual Decide while auto is active");
+    auto_script.SetWaiting(true);
+    Check(auto_script.DoString("e:overrideKey{key=124,status=32}", "virtual auto decide"),
+          "inject a dummy Decide key");
+    auto_script.RunEnterFrame();
+    Check(auto_script.DoString("assert(e:var('s.status.automode')=='1' and auto_out==0)",
+                              "virtual decide keeps auto"),
+          "dummy Decide advances without cancelling auto mode");
+    Check(!auto_script.IsWaiting(), "dummy Decide released the click wait");
+    auto_script.EndFrame();
+    Check(auto_script.DoString(
+        "e:tag{'keyconfig', role=0, keys=''}; e:tag{'exec', command='automode', mode=0}",
+        "virtual auto cleanup"), "clean up virtual auto test");
+    // Empty [automode syncse=] falls back to "any voice channel playing"
+    // (not SE/BGM): a tracked voplay blocks auto, an ordinary seplay does not.
+    {
+        Output voice_output;
+        artc::AudioChannels voice_sounds(voice_output);
+        artc::LuaEngine auto_voice;
+        Check(auto_voice.Init(&packs, ini, "android", 1280, 720, nullptr, nullptr,
+                             &voice_sounds), "auto voice engine init");
+        Check(auto_voice.DoString(R"(
+            e:tag{'automode', allow=1}
+            e:tag{'exec', command='automode', mode=1}
+            e:tag{'var', name='s.automodewait', data=0}
+            e:tag{'voplay', id='7', file='voice.ogg'}
+            assert(e:var('s.status.automode') == '1')
+        )", "auto voice setup"), "auto mode with a tracked voice channel");
+        auto_voice.SetWaiting(true);
+        auto_voice.RunEnterFrame();
+        Check(auto_voice.IsWaiting() && voice_sounds.IsPlaying("7"),
+              "empty syncse blocks auto while a tracked voice channel plays");
+        Check(auto_voice.DoString(
+            "e:tag{'vstop', id='7', time='0'}; "
+            "e:tag{'seplay', id='8', file='sfx.ogg'}", "auto voice to SE"),
+            "stop the voice and start an ordinary SE");
+        auto_voice.RunEnterFrame();
+        Check(voice_sounds.IsPlaying("8"), "ordinary SE channel is playing");
+        Check(auto_voice.DoString("assert(e:var('s.status.automode')=='1')",
+                                  "auto survives voice end"), "auto mode stays active");
+        Check(!auto_voice.IsWaiting(),
+              "empty syncse does not block on a non-voice SE channel");
+        Check(auto_voice.DoString(
+            "e:tag{'voice', file='voice2.ogg'}; e:tag{'/voice'}",
+            "auto-id voice tag"), "play [voice] without an explicit id");
+        auto_voice.SetWaiting(true);
+        auto_voice.RunEnterFrame();
+        Check(auto_voice.IsWaiting() && voice_sounds.IsPlaying("voice:1"),
+              "auto-id [voice] blocks empty syncse and /voice is a no-op");
+        Check(auto_voice.DoString("e:tag{'vstop', id='voice:1', time='0'}",
+                                  "stop auto-id voice"), "stop the auto-id voice");
+        auto_voice.RunEnterFrame();
+        Check(!auto_voice.IsWaiting(), "auto advances after the auto-id voice ends");
+        Check(auto_voice.DoString("e:tag{'exec', command='automode', mode=0}",
+                                  "auto voice cleanup"), "stop auto voice fixture");
+    }
 
     Check(lua.DoString(R"(
         assert(e:var('unassigned_parameter') == '0')
@@ -2308,6 +2371,56 @@ int main(int argc, char** argv) {
         Check(artc::ReadSaveFile((slot_dir/"one.dat").string(),after) && after==valid,
               "unsupported save preserves old slot bytes");
         scene.DeleteLayer("video");
+        std::filesystem::remove_all(slot_dir);
+    }
+    // Native backlog history survives an ARCV checkpoint: completed pages and
+    // the writebacklog/backlog configuration are restored; the currently open
+    // page is intentionally rebuilt by onLoad and starts empty.
+    {
+        const auto slot_dir = std::filesystem::temp_directory_path() /
+            ("artemis-checkpoint-backlog-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        std::filesystem::create_directories(slot_dir);
+        artc::Compositor scene;
+        scene.Init(32,32);
+        scene.SetPackManager(&fixture);
+        scene.SetSaveDirectory(slot_dir.string());
+        artc::LuaEngine engine;
+        engine.SetSaveDir(slot_dir.string());
+        Check(engine.Init(&fixture,ini,"android",32,32,&scene),"init backlog checkpoint engine");
+        Check(engine.DoString(R"(
+            e:tag{'writebacklog', mode='1'}
+            e:tag{'backlog', allow='1', includefont='1', clear='1'}
+            e:tag{'chgmsg', id='hist'}
+            e:tag{'font', face='font.ttf', size=10, width=30}
+            e:tag{'print', data='PAGE-A'}
+            e:tag{'rt'}
+            e:tag{'print', data='PAGE-B'}
+            e:tag{'rp'}
+            e:tag{'print', data='OPEN'}
+            e:tag{'var', name='t.bs', system='get_backlog_size'}
+            e:tag{'var', name='t.bt', system='get_backlog_tags', page='0', allfont='1'}
+            assert(e:var('t.bs') == '1' and e:var('t.bt.size') == '5',
+                   'bs='..tostring(e:var('t.bs'))..' bt='..tostring(e:var('t.bt.size')))
+        )","prepare backlog checkpoint"),"one completed backlog page exists before save");
+        Check(engine.SaveSnapshot("backlog.dat"),"save checkpoint with native backlog");
+        Check(engine.DoString(R"(
+            e:tag{'backlog', allow='1', includefont='0', clear='1'}
+            e:tag{'writebacklog', mode='0'}
+            e:tag{'rp'}
+        )","clear backlog before reload"),"clear native backlog before load");
+        Check(engine.LoadSnapshot("backlog.dat"),"load checkpoint with native backlog");
+        Check(engine.DoString(R"(
+            e:tag{'var', name='t.bs', system='get_backlog_size'}
+            e:tag{'var', name='t.bt', system='get_backlog_tags', page='0', allfont='1'}
+            assert(e:var('t.bs') == '1' and e:var('t.bt.size') == '5')
+            e:tag{'chgmsg', id='hist'}
+            e:tag{'font', face='font.ttf', size=10, width=30}
+            e:tag{'print', data='AFTER'}
+            e:tag{'rp'}
+            e:tag{'var', name='t.bs2', system='get_backlog_size'}
+            assert(e:var('t.bs2') == '2')
+        )","verify restored backlog and settings"),
+              "checkpoint restores completed backlog pages and writebacklog/backlog configuration");
         std::filesystem::remove_all(slot_dir);
     }
     Check(e3_private_pass,"Pass private nonloop fades exactly 20 frames once, without finishing globals or loops");

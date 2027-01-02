@@ -420,8 +420,10 @@ private:
     int tag_filter_ref_ = -2;   // LUA_NOREF
     static int l_overrideKey(lua_State *L);
     void DispatchFrameInput();
-    void DispatchClick(float x, float y, bool allow_fallback);
-    void AdvanceByInput();
+    void DispatchClick(float x, float y, bool allow_fallback, bool physical);
+    // physical = pointer/raw click; a script-injected dummy Decide must not
+    // cancel auto mode (core keys stopbyclick on physical clicks only).
+    void AdvanceByInput(bool physical = false);
     void SetAutoMode(bool enabled);
     void SetCommandSkip(bool enabled);
     void SetControlSkip(bool enabled);
@@ -527,6 +529,11 @@ private:
     bool auto_allowed_ = true, auto_enabled_ = false;
     bool auto_stop_click_ = true, auto_stop_stop_ = true;
     std::vector<std::string> auto_sync_se_;
+    // Channels whose latest playback tag was a voice tag. With an empty
+    // [automode syncse=] list, auto waits while any of these is playing
+    // (core automode_sync_ready fallback); SE/BGM channels do not block it.
+    std::map<std::string, bool> voice_channels_;
+    uint64_t voice_serial_ = 0;   // auto id for [voice] without id=
     AutoReadTimer auto_timer_;
     ReadHistory read_history_;
     bool read_history_dirty_ = false;
