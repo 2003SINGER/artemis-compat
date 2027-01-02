@@ -78,6 +78,10 @@ file(GLOB_RECURSE ARTC_CORE_SOURCES CONFIGURE_DEPENDS
     ${CMAKE_CURRENT_SOURCE_DIR}/src/input/*.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/core/*.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/util/*.cpp)
+# Logic/mock test builds need the host-renderer/mock-audio view of the core
+# even when the selected backend is GLES. Keep a copy before the platform
+# audio source swap below.
+set(ARTC_HEADLESS_TEST_SOURCES ${ARTC_CORE_SOURCES})
 # Compile exactly one Audio::Impl. Other backends remain available to hosts.
 if(_artc_audio STREQUAL "OHAUDIO")
     list(REMOVE_ITEM ARTC_CORE_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/src/audio/audio.cpp")
@@ -99,6 +103,27 @@ target_include_directories(artemis_core PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src/render
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
 target_link_libraries(artemis_core PUBLIC artemis_deps artemis_platform)
+
+# Test-only headless core for desktop GLES test runs. Most regressions are
+# backend-independent logic tests written against the host renderer/audio
+# mock (headless build), while the explicit GL suites must link artemis_core
+# as compiled for GLES. Without this split, enabling ARTC_TEST_GLES makes
+# those logic tests call real GL without a context and changes mock layout
+# expectations (e.g. runtime_regressions' text homing fixture).
+if(ARTC_BUILD_TESTS AND _artc_graphics STREQUAL "GLES"
+   AND NOT ANDROID AND NOT OHOS)
+    add_library(artemis_core_test_headless STATIC ${ARTC_HEADLESS_TEST_SOURCES})
+    add_library(artemis::test_headless ALIAS artemis_core_test_headless)
+    set_target_properties(artemis_core_test_headless PROPERTIES
+        POSITION_INDEPENDENT_CODE ON)
+    target_compile_features(artemis_core_test_headless PUBLIC cxx_std_17)
+    target_compile_options(artemis_core_test_headless PRIVATE -Wall -Wextra)
+    target_include_directories(artemis_core_test_headless PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/render
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+    target_compile_definitions(artemis_core_test_headless PRIVATE ARTC_HEADLESS=1)
+    target_link_libraries(artemis_core_test_headless PUBLIC artemis_deps)
+endif()
 
 # ---- host CLI test tool ----
 if(ARTC_BUILD_CLI)

@@ -36,6 +36,25 @@ if(_artc_graphics STREQUAL "GLES")
         target_link_libraries(artemis_platform INTERFACE "${ARTC_GLES_TARGET}")
     elseif(ANDROID OR OHOS)
         target_link_libraries(artemis_platform INTERFACE EGL GLESv2)
+    elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        # Desktop Linux GLES tests use the distribution's Mesa EGL/GLES2
+        # instead of requiring an out-of-tree ANGLE package. Hosts that need
+        # another provider (e.g. X55) still select it with ARTC_GLES_TARGET.
+        find_path(ARTC_GLES_INCLUDE_DIR GLES2/gl2.h)
+        find_path(ARTC_EGL_INCLUDE_DIR EGL/egl.h)
+        find_library(ARTC_EGL_LIBRARY EGL)
+        find_library(ARTC_GLES_LIBRARY GLESv2)
+        if(NOT ARTC_GLES_INCLUDE_DIR OR NOT ARTC_EGL_INCLUDE_DIR
+           OR NOT ARTC_EGL_LIBRARY OR NOT ARTC_GLES_LIBRARY)
+            message(FATAL_ERROR
+                "Linux GLES requires system EGL/GLES2 development files "
+                "(libegl1-mesa-dev/libgles2-mesa-dev), or an explicit "
+                "ARTC_GLES_TARGET providing EGL and GLESv2")
+        endif()
+        target_include_directories(artemis_platform INTERFACE
+            "${ARTC_GLES_INCLUDE_DIR}" "${ARTC_EGL_INCLUDE_DIR}")
+        target_link_libraries(artemis_platform INTERFACE
+            "${ARTC_EGL_LIBRARY}" "${ARTC_GLES_LIBRARY}")
     else()
         find_package(unofficial-angle CONFIG REQUIRED)
         find_path(ARTC_GLES_INCLUDE_DIR GLES2/gl2.h REQUIRED)
